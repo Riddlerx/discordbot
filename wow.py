@@ -5,9 +5,12 @@ import json
 import random
 import logging
 import asyncio
+import tempfile
 import aiohttp
 import discord
 import urllib.parse
+from copy import deepcopy
+from datetime import datetime, timezone
 from discord.ext import commands
 from typing import Optional, Dict, List
 
@@ -22,6 +25,7 @@ REALMS = {
 
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_state.json")
 CACHE_DURATION = 1800  # 30 minutes
+WEEK_SECONDS = 7 * 86400
 
 class ItemSelectionView(discord.ui.View):
     def __init__(self, items, callback):
@@ -60,6 +64,8 @@ class WoW(commands.Cog):
         # Booster tracking state
         self.booster_config: List[Dict] = []  # List of {discord_id, name, realm, last_run_at, weekly_count}
         self.last_weekly_report: str = ""  # ISO date of last Tuesday report
+        self.booster_period_start = self._next_tuesday_15utc(time.time()) - WEEK_SECONDS
+        self.booster_lock = asyncio.Lock()
         
         # Mapping classes to armor types
         self.armor_map = {
@@ -102,8 +108,16 @@ class WoW(commands.Cog):
             return json.load(f)
 
     def _write_state_file(self, state: dict) -> None:
-        with open(STATE_FILE, "w") as f:
-            json.dump(state, f)
+        f = tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(STATE_FILE), delete=False)
+        try:
+            with f:
+                json.dump(state, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(f.name, STATE_FILE)
+        finally:
+            if os.path.exists(f.name):
+                os.unlink(f.name)
 
     def _parse_char_query(self, query: str) -> tuple:
         """Extract name and realm from a query string. Supports 'name-realm' or just 'name'."""
@@ -130,19 +144,38 @@ class WoW(commands.Cog):
                 self.last_content = state.get("last_content")
                 self.booster_config = state.get("booster_config", [])
                 self.last_weekly_report = state.get("last_weekly_report", "")
+                if "booster_period_start" in state:
+                    self.booster_period_start = state["booster_period_start"]
+                else:
+                    # Older files kept a report date and a run cursor per character.
+                    timestamps = [
+                        datetime.fromisoformat(tracker["last_run_at"]).timestamp()
+                        for tracker in self.booster_config
+                        if tracker.get("weekly_count", 0) > 0 and tracker.get("last_run_at")
+                    ]
+                    if self.last_weekly_report:
+                        timestamps.append(datetime.fromisoformat(f"{self.last_weekly_report}T15:00:00+00:00").timestamp())
+                    if timestamps:
+                        self.booster_period_start = self._next_tuesday_15utc(max(timestamps)) - WEEK_SECONDS
             except Exception as e:
                 logger.warning("Error loading state: %s", e)
 
     async def save_state(self):
         """Persist bot state without blocking the event loop."""
-        state = {
-            "guild_vault_message_id": self.guild_vault_message_id,
-            "last_content": self.last_content,
-            "booster_config": self.booster_config,
-            "last_weekly_report": self.last_weekly_report
-        }
         async with self.state_lock:
-            await asyncio.to_thread(self._write_state_file, state)
+            state = {
+                "guild_vault_message_id": self.guild_vault_message_id,
+                "last_content": self.last_content,
+                "booster_config": deepcopy(self.booster_config),
+                "last_weekly_report": self.last_weekly_report,
+                "booster_period_start": self.booster_period_start,
+            }
+            write_task = asyncio.create_task(asyncio.to_thread(self._write_state_file, state))
+            try:
+                await asyncio.shield(write_task)
+            except asyncio.CancelledError:
+                await write_task
+                raise
 
     async def get_run_details(self, session: aiohttp.ClientSession, run_id: int) -> Optional[Dict]:
         """Fetch run details with caching and in-flight deduplication.
@@ -810,32 +843,18 @@ class WoW(commands.Cog):
                 
                 await asyncio.sleep(1800)
 
-    def get_last_reset_time(self) -> str:
-        """Returns the ISO string for the latest Tuesday 15:00 UTC reset."""
-        now_ts = time.time()
-        dt_utc = time.gmtime(now_ts)
-        days_since_tue = (dt_utc.tm_wday - 1) % 7
-        
-        # Get Tuesday at 15:00 UTC
-        import calendar
-        tue_date = time.gmtime(now_ts - days_since_tue * 86400)
-        tue_reset_str = f"{tue_date.tm_year}-{tue_date.tm_mon:02d}-{tue_date.tm_mday:02d} 15:00:00"
-        tue_reset_ts = calendar.timegm(time.strptime(tue_reset_str, "%Y-%m-%d %H:%M:%S"))
-        
-        # If it is Tuesday but before 15:00, go back 7 days
-        if now_ts < tue_reset_ts:
-            tue_reset_ts -= 7 * 86400
-            
-        return time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(tue_reset_ts))
-
     async def scan_booster(self, tracker, session: aiohttp.ClientSession) -> bool:
         """Scan a single booster character for new runs. Returns True if new runs were found."""
+        async with self.booster_lock:
+            return await self._scan_booster(tracker, session)
+
+    async def _scan_booster(self, tracker, session: aiohttp.ClientSession) -> bool:
         try:
             name, realm = tracker["name"], tracker["realm"]
-            last_reset = self.get_last_reset_time()
-            
-            # Start scanning from the last processed run
-            last_run_at = max(tracker.get("last_run_at", ""), last_reset)
+            period_start = self.booster_period_start
+            period_end = period_start + WEEK_SECONDS
+            last_run = tracker.get("last_run_at")
+            last_run_at = datetime.fromisoformat(last_run).timestamp() if last_run else period_start
             max_processed_at = last_run_at
 
             rio_url = f"https://raider.io/api/v1/characters/profile?region=us&realm={urllib.parse.quote(realm.lower())}&name={urllib.parse.quote(name.lower())}&fields=mythic_plus_recent_runs"
@@ -856,11 +875,13 @@ class WoW(commands.Cog):
                 level = run.get("mythic_level", 0)
                 if level >= 10:
                     completed_at = run.get("completed_at")
-                    # Ignore runs before this week's reset
-                    if not completed_at or completed_at < last_reset:
+                    if not completed_at:
                         continue
-                        
-                    if completed_at > last_run_at:
+                    completed_ts = datetime.fromisoformat(completed_at).timestamp()
+                    if not period_start <= completed_ts < period_end:
+                        continue
+
+                    if completed_ts >= last_run_at:
                         run_id = run.get("keystone_run_id")
                         if not run_id:
                             continue
@@ -868,8 +889,8 @@ class WoW(commands.Cog):
                         # Prevent double counting boosts
                         if run_id in tracker["counted_runs"]:
                             # Still count this as "processed" to advance last_run_at
-                            if completed_at > max_processed_at:
-                                max_processed_at = completed_at
+                            if completed_ts > max_processed_at:
+                                max_processed_at = completed_ts
                             continue
                             
                         run_details = await self.get_run_details(session, run_id)
@@ -936,8 +957,8 @@ class WoW(commands.Cog):
                             tracker["counted_runs"] = tracker["counted_runs"][-100:]
 
                         # Successfully processed this run
-                        if completed_at > max_processed_at:
-                            max_processed_at = completed_at
+                        if completed_ts > max_processed_at:
+                            max_processed_at = completed_ts
 
                         if is_boost:
                             new_runs.append(completed_at)
@@ -946,7 +967,8 @@ class WoW(commands.Cog):
                             logger.info(f"  -> Not a boost: {run.get('dungeon')} +{level} | Eff: {efficiency:.1%}")
 
             # Advance last_run_at only to the latest successfully processed run
-            tracker["last_run_at"] = max_processed_at
+            if max_processed_at > last_run_at:
+                tracker["last_run_at"] = datetime.fromtimestamp(max_processed_at, timezone.utc).isoformat()
 
             if new_runs:
                 count = len(new_runs)
@@ -978,36 +1000,41 @@ class WoW(commands.Cog):
             await asyncio.sleep(1800) # Run every 30 mins
 
     async def weekly_report_checker(self):
-        """Post the weekly booster summary exactly at WoW reset: Tuesday 15:00 UTC (00:00 JST Wednesday)."""
+        """Close the tracked period at reset or catch up after downtime."""
         await self.bot.wait_until_ready()
+        pending_save = False
         while not self.bot.is_closed():
             try:
-                now_ts = time.time()
-                next_reset_ts = self._next_tuesday_15utc(now_ts)
-                event_iso = time.strftime("%Y-%m-%d", time.gmtime(next_reset_ts))
+                if pending_save:
+                    await self.save_state()
+                    pending_save = False
 
-                if self.last_weekly_report == event_iso:
-                    # Already fired for this reset; wait for the next one.
-                    await asyncio.sleep(max(0.0, next_reset_ts - time.time()) + 600)
-                    continue
-
-                delay = next_reset_ts - now_ts
+                period_end = self.booster_period_start + WEEK_SECONDS
+                delay = period_end - time.time()
                 if delay > 0:
                     await asyncio.sleep(delay)
-
-                if self.last_weekly_report == event_iso:
-                    await asyncio.sleep(600)
                     continue
 
-                await self.send_weekly_booster_report()
-                self.last_weekly_report = event_iso
-                # Reset counts for all characters
-                for tracker in self.booster_config:
-                    tracker["weekly_count"] = 0
-                await self.save_state()
+                async with self.booster_lock:
+                    channel = None
+                    if self.booster_config:
+                        report_date = time.strftime("%Y-%m-%d", time.gmtime(period_end))
+                        channel = await self.send_weekly_booster_report(report_date)
+                        self.last_weekly_report = report_date
+                        for tracker in self.booster_config:
+                            tracker["weekly_count"] = 0
+
+                    # Keep one tracked period. After a long outage resume with the current week.
+                    self.booster_period_start = max(period_end, self._next_tuesday_15utc(time.time()) - WEEK_SECONDS)
+                    pending_save = True
+                    await self.save_state()
+                    pending_save = False
+
+                if channel:
+                    await self._send_vault_greeting(channel)
             except Exception as e:
                 logger.error("Error in weekly report checker: %s", e)
-                await asyncio.sleep(3600)
+                await asyncio.sleep(300)
 
     @staticmethod
     def _next_tuesday_15utc(now_ts: float) -> float:
@@ -1016,40 +1043,37 @@ class WoW(commands.Cog):
         days_since_tue = (t.tm_wday - 1) % 7  # tm_wday: Mon=0 ... Tue=1 ... Sun=6
         reset_ts = calendar.timegm((t.tm_year, t.tm_mon, t.tm_mday, 15, 0, 0)) - days_since_tue * 86400
         if reset_ts <= now_ts:
-            reset_ts += 7 * 86400
+            reset_ts += WEEK_SECONDS
         return reset_ts
 
-    async def send_weekly_booster_report(self):
-        """Send this week's booster stats to the guild channel."""
-        channel = self.bot.get_channel(self.guild_channel_id)
-        if not channel:
-            try:
-                channel = await self.bot.fetch_channel(self.guild_channel_id)
-            except Exception:
-                logger.error("Could not find guild channel %s for weekly report", self.guild_channel_id)
-                return
+    async def send_weekly_booster_report(self, report_date: str | None = None):
+        """Scan and post the tracked period while holding the booster lock."""
+        channel = self.bot.get_channel(self.guild_channel_id) or await self.bot.fetch_channel(self.guild_channel_id)
 
-        # Final scan before reset so the Tuesday report includes any late runs.
         updated = False
         for tracker in self.booster_config:
-            if await self.scan_booster(tracker, self._session):
+            if await self._scan_booster(tracker, self._session):
                 updated = True
             await asyncio.sleep(1)
 
         if updated:
             await self.save_state()
 
+        title = f"🚀 Booster Ranking • Week Ending {report_date}" if report_date else "🚀 Weekly Booster Ranking"
+        await channel.send(embed=self._build_booster_stats_embed(title=title))
+        return channel
+
+    async def _send_vault_greeting(self, channel):
         role_mention = "@Olympians"
-        if channel.guild:
+        if getattr(channel, "guild", None):
             role = discord.utils.get(channel.guild.roles, name="Olympians")
             if role:
                 role_mention = role.mention
 
-        embed = self._build_booster_stats_embed(title="🚀 Last Week's Booster Ranking")
-
-        await channel.send(content=f"🍀 **GOOD LUCK ON VAULTS {role_mention}!**", delete_after=3600)
-        await channel.send(embed=embed)
-        await self.save_state()
+        try:
+            await channel.send(content=f"🍀 **GOOD LUCK ON VAULTS {role_mention}!**", delete_after=3600)
+        except discord.HTTPException as exc:
+            logger.warning("Could not send the vault greeting: %s", exc)
 
     def _build_booster_stats_embed(self, title="🚀 Weekly Booster Stats"):
         """Build the current weekly booster stats embed, grouped by friend."""
@@ -1273,22 +1297,11 @@ class WoW(commands.Cog):
                     results.append(f"⚠️ {query}: Already tracked")
                     continue
 
-                # Calculate Tuesday reset
-                now_ts = time.time()
-                dt_utc = time.gmtime(now_ts)
-                days_since_tue = (dt_utc.tm_wday - 1) % 7
-                import calendar
-                tue_date = time.gmtime(now_ts - days_since_tue * 86400)
-                tue_reset_str = f"{tue_date.tm_year}-{tue_date.tm_mon:02d}-{tue_date.tm_mday:02d} 15:00:00"
-                tue_reset_ts = calendar.timegm(time.strptime(tue_reset_str, "%Y-%m-%d %H:%M:%S"))
-                if now_ts < tue_reset_ts: tue_reset_ts -= 7 * 86400
-                iso_start = time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(tue_reset_ts))
-                
                 new_tracker = {
                     "friend_name": friend_name,
                     "name": profile["name"],
                     "realm": profile["realm"]["slug"],
-                    "last_run_at": iso_start,
+                    "last_run_at": "",
                     "weekly_count": 0
                 }
                 self.booster_config.append(new_tracker)
@@ -1374,7 +1387,14 @@ class WoW(commands.Cog):
     @commands.check(lambda ctx: ctx.author.id == 692434522532479127)
     async def booster_report(self, ctx):
         """Manually trigger the weekly booster report (Admin only)."""
-        await self.send_weekly_booster_report()
+        try:
+            async with self.booster_lock:
+                channel = await self.send_weekly_booster_report()
+        except discord.HTTPException as exc:
+            logger.warning("Could not post the manual booster report: %s", exc)
+            await ctx.send("⚠️ Could not post the booster report in the configured channel.")
+            return
+        await self._send_vault_greeting(channel)
         await ctx.send("✅ Weekly booster report sent.")
 
     @booster.command(name="clear_cache")
@@ -1386,16 +1406,15 @@ class WoW(commands.Cog):
 
     async def _perform_deep_scan(self, tracker):
         """Helper to re-evaluate recent runs for a tracker. Returns a status message."""
-        original_last_run = tracker.get("last_run_at")
-        # Reset last_run_at to re-scan recent runs
-        tracker["last_run_at"] = ""
-        
-        updated = await self.scan_booster(tracker, self._session)
-        
-        # Restore original last_run_at if it was newer, 
-        # but keep it updated if we found newer runs.
-        if original_last_run and tracker.get("last_run_at", "") < original_last_run:
-            tracker["last_run_at"] = original_last_run
+        async with self.booster_lock:
+            original_last_run = tracker.get("last_run_at")
+            tracker["last_run_at"] = ""
+            try:
+                updated = await self._scan_booster(tracker, self._session)
+            finally:
+                last_run = tracker.get("last_run_at")
+                if original_last_run and (not last_run or datetime.fromisoformat(last_run) < datetime.fromisoformat(original_last_run)):
+                    tracker["last_run_at"] = original_last_run
             
         await self.save_state()
         status = "Updated" if updated else "No new runs"
@@ -1502,11 +1521,12 @@ class WoW(commands.Cog):
         
         target_norm = norm(realm)
         found_tracker = None
-        for t in self.booster_config:
-            if t["name"].lower() == name.lower() and norm(t["realm"]) == target_norm:
-                t["weekly_count"] = max(0, t.get("weekly_count", 0) + amount)
-                found_tracker = t
-                break
+        async with self.booster_lock:
+            for tracker in self.booster_config:
+                if tracker["name"].lower() == name.lower() and norm(tracker["realm"]) == target_norm:
+                    tracker["weekly_count"] = max(0, tracker.get("weekly_count", 0) + amount)
+                    found_tracker = tracker
+                    break
         
         if found_tracker:
             await self.save_state()
@@ -1519,12 +1539,13 @@ class WoW(commands.Cog):
     @commands.check(lambda ctx: ctx.author.id == 692434522532479127)
     async def booster_reset(self, ctx):
         """Reset all weekly tracking data so deep_scan_all re-evaluates with current thresholds (Admin only)."""
-        for tracker in self.booster_config:
-            tracker["weekly_count"] = 0
-            tracker["counted_runs"] = []
-            tracker["last_run_at"] = ""
-        self._run_details_cache = {}
-        await self.save_state()
+        async with self.booster_lock:
+            for tracker in self.booster_config:
+                tracker["weekly_count"] = 0
+                tracker["counted_runs"] = []
+                tracker["last_run_at"] = ""
+            self._run_details_cache = {}
+            await self.save_state()
         await ctx.send(f"✅ Reset weekly data for **{len(self.booster_config)}** characters. Run `!booster deep_scan_all` to re-scan.")
 
 

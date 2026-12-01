@@ -221,7 +221,7 @@ async def on_command_error(ctx, error):
         return
 
     if isinstance(original, commands.CheckFailure):
-        await ctx.send("⛔ You cannot use that command here.")
+        await ctx.send(str(original) or "⛔ You cannot use that command here.")
         return
 
     logger.exception(

@@ -38,8 +38,8 @@ class AIChat(commands.Cog):
         self.cache: Dict[str, str] = OrderedDict()
         self.cache_max_size = 50
 
-        # Chat histories per user
-        self.chat_histories: Dict[int, list] = {}
+        # Chat histories are isolated by server, channel and user.
+        self.chat_histories: Dict[tuple[int, int, int], list] = {}
         self.history_max_length = 20 # 10 turns (user + model)
 
         if self.api_key:
@@ -130,7 +130,7 @@ class AIChat(commands.Cog):
             name: The character's name.
             realm: The character's realm (server). Optional.
         """
-        logger.info("Tool Call: lookup_wow_character(name=%s, realm=%s)", name, realm)
+        logger.info("Tool Call: lookup_wow_character")
         wow_cog = self.bot.get_cog("WoW")
         if not wow_cog:
             return "WoW lookup tool is currently unavailable."
@@ -174,7 +174,7 @@ class AIChat(commands.Cog):
                     f"Weekly Vault: Keys({keys[0]}/{keys[1]}/{keys[2]}), Raid({'/'.join(raid)})"
                 )
             except Exception as e:
-                logger.warning("Error looking up %s on %s: %s", name, r, e)
+                logger.warning("WoW character lookup failed (%s)", type(e).__name__)
                 continue
         
         return f"Character '{name}' was not found on any common realms. Please specify the realm (e.g., 'Name-Realm')."
@@ -188,7 +188,7 @@ class AIChat(commands.Cog):
         Args:
             query: The search query to look up on the web.
         """
-        logger.info("Tool Call: web_search(query=%s)", query)
+        logger.info("Tool Call: web_search")
         if not self._session:
             return "Web search is unavailable right now. Please try again later."
 
@@ -208,12 +208,11 @@ class AIChat(commands.Cog):
                 timeout=aiohttp.ClientTimeout(total=20),
             ) as resp:
                 if resp.status != 200:
-                    body = await resp.text()
-                    logger.warning("Tavily search failed (%d): %s", resp.status, body[:300])
+                    logger.warning("Tavily search failed (%d)", resp.status)
                     return "Web search failed. Please try again later."
                 data = await resp.json()
         except Exception as e:
-            logger.warning("Tavily search error: %s", e)
+            logger.warning("Tavily search error (%s)", type(e).__name__)
             return "Web search failed. Please try again later."
 
         results = data.get("results") or []
@@ -243,19 +242,24 @@ class AIChat(commands.Cog):
             chunks.append(text)
         return chunks
 
-    async def _call_gemini(self, prompt: str, user_id: Optional[int] = None, image_parts: Optional[list] = None) -> str:
+    @staticmethod
+    def _history_key(ctx: commands.Context) -> tuple[int, int, int]:
+        return ctx.guild.id, ctx.channel.id, ctx.author.id
+
+    async def _call_gemini(
+        self, prompt: str, history_key: tuple[int, int, int] | None = None, image_parts: Optional[list] = None
+    ) -> str:
         """Call the Gemini API with model fallback logic."""
-        # Check cache first if no user_id (not a chat context)
-        if not user_id:
+        if history_key is None:
             cache_key = prompt.strip().lower()
             if cache_key in self.cache:
-                logger.info("Cache hit for prompt: %s", cache_key)
+                logger.info("Gemini cache hit")
                 val = self.cache.pop(cache_key)
                 self.cache[cache_key] = val
                 return val
 
         # Build contents array with history
-        history = self.chat_histories.get(user_id, []) if user_id else []
+        history = self.chat_histories.setdefault(history_key, []) if history_key is not None else []
         contents = list(history)
         
         user_parts = [{"text": prompt}]
@@ -265,8 +269,9 @@ class AIChat(commands.Cog):
         contents.append({"role": "user", "parts": user_parts})
 
         # Try models in order
+        quota_errors = 0
         for i, model_name in enumerate(self.models):
-            logger.debug("Prompting %s: %s", model_name, prompt)
+            logger.debug("Calling Gemini model %s", model_name)
             try:
                 response = await self.client.aio.models.generate_content(
                     model=model_name,
@@ -277,12 +282,12 @@ class AIChat(commands.Cog):
                 if not response.text:
                     continue
                 
-                if user_id:
-                    history.append({"role": "user", "parts": [{"text": prompt}]})
-                    history.append({"role": "model", "parts": [{"text": response.text}]})
-                    if len(history) > self.history_max_length:
-                        history = history[-self.history_max_length:]
-                    self.chat_histories[user_id] = history
+                if history_key is not None:
+                    # An in-flight request must not restore history cleared by !forget.
+                    if self.chat_histories.get(history_key) is history:
+                        history.append({"role": "user", "parts": [{"text": prompt}]})
+                        history.append({"role": "model", "parts": [{"text": response.text}]})
+                        del history[:-self.history_max_length]
                 else:
                     self.cache[cache_key] = response.text
                     if len(self.cache) > self.cache_max_size:
@@ -293,17 +298,21 @@ class AIChat(commands.Cog):
             except Exception as e:
                 err_msg = str(e).upper()
                 if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg or "QUOTA" in err_msg:
-                    logger.warning("%s quota exhausted. Waiting 2s...", model_name)
-                    await asyncio.sleep(2)
+                    quota_errors += 1
+                    logger.warning("%s quota exhausted", model_name)
+                    if i < len(self.models) - 1:
+                        await asyncio.sleep(2)
                     continue # Try next model
                 
                 if i == len(self.models) - 1:
-                    logger.exception("Final error calling %s", model_name)
-                    raise APIError(str(e))
+                    logger.warning("Final error calling %s (%s)", model_name, type(e).__name__)
+                    raise APIError() from None
                 
-                logger.warning("Error calling %s: %s", model_name, e)
+                logger.warning("Error calling %s (%s)", model_name, type(e).__name__)
                 continue 
         
+        if quota_errors == len(self.models):
+            raise APIError(quota_exhausted=True)
         return "I'm sorry, I couldn't generate a response."
 
     async def _expand_prompt(self, user_prompt: str) -> str:
@@ -335,13 +344,12 @@ class AIChat(commands.Cog):
                     )
                     if response.text:
                         expanded = response.text.strip()
-                        logger.info("Expanded prompt: %s -> %s", user_prompt, expanded)
                         return expanded
                 except Exception as e:
-                    logger.warning("Failed to expand prompt with %s: %s", model_name, e)
+                    logger.warning("Failed to expand prompt with %s (%s)", model_name, type(e).__name__)
                     continue
         except Exception as e:
-            logger.exception("Failed to expand prompt using Gemini")
+            logger.warning("Failed to expand prompt using Gemini (%s)", type(e).__name__)
         
         return user_prompt
 
@@ -353,7 +361,7 @@ class AIChat(commands.Cog):
             await ctx.send("⚠️ Please provide a prompt. Example: `!draw A cybernetic dragon.`")
             return
 
-        logger.info("Processing !draw from %s: %s", ctx.author, prompt)
+        started = time.perf_counter()
         async with ctx.typing():
             try:
                 import aiohttp
@@ -389,11 +397,13 @@ class AIChat(commands.Cog):
                 embed.set_image(url="attachment://generated_image.png")
                 embed.set_footer(text=f"Requested by {ctx.author.display_name}")
                 await ctx.send(embed=embed, file=file)
+                logger.info("Image generated in %.2fs", time.perf_counter() - started)
 
             except asyncio.TimeoutError:
+                logger.warning("Image generation timed out after %.2fs", time.perf_counter() - started)
                 await ctx.send("⏳ Image generation timed out. Please try again with a simpler prompt.")
             except Exception as e:
-                logger.exception("Error in !draw image generation")
+                logger.warning("Image generation failed (%s)", type(e).__name__)
                 await ctx.send("⚠️ Something went wrong generating the image. Please try again.")
 
     @draw.error
@@ -417,7 +427,7 @@ class AIChat(commands.Cog):
             
         prompt = prompt or "Please describe this image."
 
-        logger.info("Processing !ask from %s: %s", ctx.author, prompt)
+        started = time.perf_counter()
         async with ctx.typing():
             try:
                 image_parts = []
@@ -432,8 +442,8 @@ class AIChat(commands.Cog):
                             types.Part.from_bytes(data=image_bytes, mime_type=attachment.content_type)
                         )
 
-                text = await self._call_gemini(prompt, user_id=ctx.author.id, image_parts=image_parts)
-                logger.info("Gemini returned %d characters", len(text))
+                text = await self._call_gemini(prompt, history_key=self._history_key(ctx), image_parts=image_parts)
+                logger.info("Gemini returned %d characters in %.2fs", len(text), time.perf_counter() - started)
 
                 # Discord has a 2000 character limit per message
                 if len(text) > 1990:
@@ -444,14 +454,12 @@ class AIChat(commands.Cog):
                     await ctx.send(text)
 
             except APIError as e:
-                logger.error("AI API error: %s", e)
-                err_lower = str(e).lower()
-                if "429" in err_lower or "quota" in err_lower or "resource exhausted" in err_lower:
-                    await ctx.send("🛑 **AI Limit Reached!** I have run out of AI credits/quota for right now. Please try again later! 😴")
+                if e.quota_exhausted:
+                    await ctx.send("🛑 AI quota reached. Please try again later.")
                 else:
-                    await ctx.send(f"⚠️ Something went wrong with the AI: {e}")
+                    await ctx.send("⚠️ The AI request failed. Please try again later.")
             except Exception as e:
-                logger.exception("Unexpected error in AI chat")
+                logger.warning("AI chat failed after %.2fs (%s)", time.perf_counter() - started, type(e).__name__)
                 await ctx.send("⚠️ Something went wrong. Please try again.")
 
     @ask.error
@@ -462,9 +470,8 @@ class AIChat(commands.Cog):
     @commands.command(name="forget")
     async def forget(self, ctx):
         """Clear your AI chat history so the AI forgets your previous messages."""
-        if ctx.author.id in self.chat_histories:
-            del self.chat_histories[ctx.author.id]
-            await ctx.send("🧹 **Chat history cleared!** I've completely forgotten our conversation. What would you like to talk about next?")
+        if self.chat_histories.pop(self._history_key(ctx), None) is not None:
+            await ctx.send("🧹 Your AI chat history in this channel was cleared.")
         else:
             await ctx.send("🧹 Your chat history was already empty!")
 
@@ -508,9 +515,8 @@ class AIChat(commands.Cog):
                         )
                         if response.text:
                             speech_text = response.text.strip()
-                            logger.info("Smart Say: '%s' -> '%s'", text, speech_text)
                     except Exception as ge:
-                        logger.warning("Gemini failed for Smart Say, falling back to literal repeat: %s", ge)
+                        logger.warning("Gemini failed for Smart Say, falling back to literal repeat (%s)", type(ge).__name__)
 
                 # Remove 'repeat ' prefix if it was used to force repeat
                 if text.lower().startswith("repeat "):
@@ -539,7 +545,8 @@ class AIChat(commands.Cog):
                         st = music_cog.state(ctx.guild.id)
                         st.last_voice_channel_id = ctx.author.voice.channel.id
                     except Exception as e:
-                        await ctx.send(f"⚠️ Could not connect to voice: {e}")
+                        logger.warning("TTS voice connection failed (%s)", type(e).__name__)
+                        await ctx.send("⚠️ Could not connect to voice.")
                         if os.path.exists(output_file): os.remove(output_file)
                         return
 
@@ -548,7 +555,8 @@ class AIChat(commands.Cog):
                     await ctx.message.add_reaction("🗣️")
                 else:
                     def after_playing(error):
-                        if error: logger.error("Error playing TTS: %s", error)
+                        if error:
+                            logger.error("Error playing TTS (%s)", type(error).__name__)
                         if os.path.exists(output_file):
                             try: os.remove(output_file)
                             except: pass
@@ -560,15 +568,17 @@ class AIChat(commands.Cog):
                     await ctx.message.add_reaction("🗣️")
 
             except Exception as e:
-                logger.exception("Error in !say")
-                await ctx.send(f"⚠️ Failed to generate voice: {e}")
+                logger.warning("TTS request failed (%s)", type(e).__name__)
+                await ctx.send("⚠️ Failed to generate voice.")
                 if 'output_file' in locals() and os.path.exists(output_file):
                     try: os.remove(output_file)
                     except Exception:
                         pass
 
 class APIError(Exception):
-    pass
+    def __init__(self, *, quota_exhausted: bool = False):
+        super().__init__()
+        self.quota_exhausted = quota_exhausted
 
 async def setup(bot):
     await bot.add_cog(AIChat(bot))

@@ -35,6 +35,10 @@ _FAST_START_STREAMING = os.getenv("MUSIC_FAST_START_STREAMING", "false").strip()
 _PREFETCH_ENABLED = os.getenv("MUSIC_PREFETCH_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
 _MUSIC_SEARCH_TIMEOUT = int(os.getenv("MUSIC_SEARCH_TIMEOUT", "60")) # seconds
 
+def in_playback_channel(member, voice_client) -> bool:
+    voice = getattr(member, "voice", None)
+    return bool(voice and voice.channel and (voice_client is None or voice.channel == voice_client.channel))
+
 # ── Views ───────────────────────────────────────────────────────────────────
 
 class MusicControlView(discord.ui.View):
@@ -45,6 +49,13 @@ class MusicControlView(discord.ui.View):
 
     def get_music_cog(self):
         return self.bot.get_cog("Music")
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        voice_client = interaction.guild.voice_client if interaction.guild else None
+        if voice_client and in_playback_channel(interaction.user, voice_client):
+            return True
+        await interaction.response.send_message("❌ Join my voice channel to use these controls.", ephemeral=True)
+        return False
 
     @discord.ui.button(emoji="⏯️", style=discord.ButtonStyle.primary)
     async def play_pause_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -250,12 +261,16 @@ class Music(commands.Cog):
             return
         st.empty_disconnect_task = self.bot.loop.create_task(self._empty_disconnect_watch(guild.id))
 
-    async def _connect_to_voice_channel(self, guild: discord.Guild, voice_channel: discord.VoiceChannel) -> bool:
+    async def _connect_to_voice_channel(
+        self, guild: discord.Guild, voice_channel: discord.VoiceChannel, *, allow_move: bool = True
+    ) -> bool:
         st = self.state(guild.id)
         async with st.connection_lock:
             vc = guild.voice_client
             try:
                 if vc:
+                    if vc.channel != voice_channel and not allow_move:
+                        return False
                     if vc.is_connected():
                         if vc.channel == voice_channel:
                             return True
@@ -608,7 +623,6 @@ class Music(commands.Cog):
             )
             self._reset_playback_state(st, clear_queue=True)
             await vc.disconnect()
-            await asyncio.to_thread(cleanup_all)
             gc.collect()
         except asyncio.CancelledError:
             logger.info("Cancelled empty-channel timer guild=%s", guild_id)
@@ -619,17 +633,17 @@ class Music(commands.Cog):
     async def cog_check(self, ctx: commands.Context) -> bool:
         """Restrict music commands to one text channel per guild."""
         if ctx.guild is None:
-            await ctx.send("\u274c Music commands can only be used in a server.")
-            return False
+            raise commands.NoPrivateMessage()
 
         # Default to 'music-bot' if not specified in environment
         music_channel_name = os.getenv("MUSIC_TEXT_CHANNEL", "music-bot")
 
-        if isinstance(ctx.channel, discord.TextChannel) and ctx.channel.name == music_channel_name:
-            return True
+        if not isinstance(ctx.channel, discord.TextChannel) or ctx.channel.name != music_channel_name:
+            raise commands.CheckFailure(f"❌ Music commands can only be used in the #{music_channel_name} channel.")
 
-        await ctx.send(f"\u274c Music commands can only be used in the #{music_channel_name} channel.")
-        return False
+        if ctx.command.name not in {"queue", "nowplaying"} and not in_playback_channel(ctx.author, ctx.voice_client):
+            raise commands.CheckFailure("❌ Join my voice channel to control playback." if ctx.voice_client else "❌ Join a voice channel first.")
+        return True
 
     # ── internal playback ────────────────────────────────────────────────────
 
@@ -641,7 +655,7 @@ class Music(commands.Cog):
                 await ctx.send("\u274c Join a voice channel first.")
                 return False
 
-            connected = await self._connect_to_voice_channel(ctx.guild, ctx.author.voice.channel)
+            connected = await self._connect_to_voice_channel(ctx.guild, ctx.author.voice.channel, allow_move=False)
             if not connected:
                 await ctx.send("\u274c Voice connection failed.")
             return connected
@@ -1346,7 +1360,6 @@ class Music(commands.Cog):
         self._reset_playback_state(st, clear_queue=True)
         if ctx.voice_client:
             await ctx.voice_client.disconnect()
-        await asyncio.to_thread(cleanup_all)
         gc.collect()
         await ctx.send("\u23f9\ufe0f Stopped and left the channel.")
 
