@@ -19,6 +19,7 @@ from music_backend import (
     get_yt_dlp_auth_config,
     parse_cookies_for_ffmpeg,
     resolve_track_info,
+    resolved_track_url,
     search_and_download,
     track_label,
     warmup_extractors,
@@ -105,6 +106,33 @@ class MusicControlView(discord.ui.View):
 
 # ── Per-guild state ────────────────────────────────────────────────────────────
 
+class TrackLoadStatus:
+    def __init__(self, channel):
+        self.channel = channel
+        self.message_task: asyncio.Task | None = None
+        self.finished = False
+
+    def found(self, info: dict):
+        if self.channel and self.message_task is None and not self.finished:
+            title = discord.utils.escape_markdown(info.get("title") or "Unknown track")[:1800]
+            self.message_task = asyncio.create_task(self.channel.send(
+                f"🔎 Found **{title}**. Loading audio…", allowed_mentions=discord.AllowedMentions.none(),
+            ))
+
+    async def finish(self, *, content=None, embed=None, view=None) -> bool:
+        if self.finished:
+            return False
+        self.finished = True
+        if self.message_task is None:
+            return False
+        try:
+            message = await self.message_task
+            await message.edit(content=content, embed=embed, view=view)
+            return True
+        except discord.HTTPException:
+            return False
+
+
 class GuildState:
     def __init__(self):
         self.queue: deque[dict] = deque()
@@ -146,7 +174,7 @@ class Music(commands.Cog):
         if _CLEANUP_ON_START:
             await asyncio.to_thread(cleanup_all)
         else:
-            await asyncio.to_thread(cleanup_stale_audio_files, 7200)
+            await asyncio.to_thread(cleanup_stale_audio_files)
         self._warmup_task = asyncio.create_task(self._warmup_extractors())
         self._cleanup_task = asyncio.create_task(self._periodic_cleanup())
         self._voice_watchdog_task = asyncio.create_task(self._voice_watchdog())
@@ -168,8 +196,11 @@ class Music(commands.Cog):
         """Periodically remove old audio files to save disk space."""
         try:
             while True:
-                await asyncio.sleep(3600)
-                await asyncio.to_thread(cleanup_stale_audio_files, 7200)
+                await asyncio.sleep(60)
+                try:
+                    await asyncio.to_thread(cleanup_stale_audio_files)
+                except OSError:
+                    logger.warning("Could not prune the audio cache", exc_info=True)
         except asyncio.CancelledError:
             pass
 
@@ -227,7 +258,7 @@ class Music(commands.Cog):
 
     @staticmethod
     def _track_query(info: dict) -> str | None:
-        return info.get("original_url") or info.get("webpage_url") or info.get("title")
+        return resolved_track_url(info) or info.get("original_url") or info.get("title")
 
     async def _resolve_track_audio(
         self,
@@ -251,6 +282,8 @@ class Music(commands.Cog):
             logger.warning("Download failed for track, falling back to stream query=%r", query, exc_info=True)
             resolved_info, audio_path = await search_and_download(query, download=False)
 
+        if info.get("id") and resolved_info.get("id") != info["id"]:
+            raise RuntimeError("The selected track could not be loaded.")
         resolved_info["original_url"] = info.get("original_url", query)
         resolved_info["_audio_path"] = audio_path
         return resolved_info, audio_path
@@ -398,6 +431,7 @@ class Music(commands.Cog):
         announce_channel=None,
         announce_text: str | None = None,
         announce_embed: discord.Embed | None = None,
+        load_status: TrackLoadStatus | None = None,
         seek_seconds: int = 0,
         my_gen: int | None = None,
     ):
@@ -422,15 +456,6 @@ class Music(commands.Cog):
         st.is_loading = False
         st.playback_started_at = time.monotonic() - max(seek_seconds, 0)
 
-        # Include view for interactive controls
-        view = MusicControlView(self.bot, guild.id)
-        
-        if announce_channel:
-            if announce_embed:
-                await announce_channel.send(content=announce_text, embed=announce_embed, view=view)
-            elif announce_text:
-                await announce_channel.send(announce_text, view=view)
-
         log_path = "<stream-url>" if audio_path.startswith("http") else audio_path
         logger.info(
             "Starting playback guild=%s track=%s path=%s seek=%ss volume=%.2f",
@@ -449,6 +474,15 @@ class Music(commands.Cog):
             self._schedule_prefetch(guild.id)
             if audio_path.startswith("http"):
                 self._schedule_current_track_download(guild.id)
+
+        if announce_channel and (announce_embed or announce_text):
+            view = MusicControlView(self.bot, guild.id)
+            try:
+                if load_status and await load_status.finish(content=announce_text, embed=announce_embed, view=view):
+                    return
+                await announce_channel.send(content=announce_text, embed=announce_embed, view=view)
+            except discord.HTTPException:
+                logger.warning("Could not announce playback guild=%s", guild.id, exc_info=True)
 
     async def _recover_voice_connection(self, guild_id: int, *, reason: str):
         guild = self.bot.get_guild(guild_id)
@@ -668,13 +702,14 @@ class Music(commands.Cog):
             logger.exception("Voice connection failed guild=%s: %s", ctx.guild.id, exc)
             return False
 
-    async def _play_track(self, ctx: commands.Context, info: dict, *, ensure_voice: bool = True):
+    async def _play_track(self, ctx: commands.Context, info: dict, *, ensure_voice: bool = True, load_status=None):
         self._remember_context(ctx)
         await self._play_track_for_guild(
             ctx.guild,
             info,
             text_channel=ctx.channel,
             ensure_voice=ensure_voice,
+            load_status=load_status,
         )
 
     async def _play_track_for_guild(
@@ -685,6 +720,7 @@ class Music(commands.Cog):
         text_channel=None,
         ensure_voice: bool = True,
         status_message: str | None = None,
+        load_status: TrackLoadStatus | None = None,
         auto_advance_on_error: bool = True,
     ):
         """Start playing a track. Uses cached file or fast stream URL.
@@ -711,19 +747,33 @@ class Music(commands.Cog):
         title = info.get('title', 'Unknown')
         my_gen = st.load_generation + 1
         st.load_generation = my_gen
+        load_status = load_status or TrackLoadStatus(text_channel)
+        selected_track = info if info.get("id") else None
+
+        def track_found(found_info):
+            nonlocal selected_track
+            if my_gen == st.load_generation:
+                selected_track = selected_track or found_info
+                load_status.found(selected_track)
 
         try:
             # Use local file if available, otherwise resolve a stream/file for playback.
             audio_path = info.get('_audio_path')
             if not audio_path or (not audio_path.startswith("http") and not os.path.exists(audio_path)):
                 try:
-                    query = info.get('original_url') or info.get('webpage_url') or info.get('title')
+                    query = self._track_query(info)
+                    if resolved_track_url(info):
+                        track_found(info)
                     try:
                         info, audio_path = await asyncio.wait_for(
-                            search_and_download(query, download=not _FAST_START_STREAMING),
+                            search_and_download(query, download=not _FAST_START_STREAMING, on_track_found=track_found),
                             timeout=45.0
                         )
                     except Exception as e:
+                        if selected_track:
+                            query = resolved_track_url(selected_track)
+                            if not query:
+                                raise
                         if not _FAST_START_STREAMING:
                             logger.warning("Download failed for track, falling back to stream: %s", e)
                             info, audio_path = await asyncio.wait_for(
@@ -733,19 +783,21 @@ class Music(commands.Cog):
                         else:
                             logger.warning("Fast-start stream failed for track, falling back to download: %s", e)
                             info, audio_path = await asyncio.wait_for(
-                                search_and_download(query, download=True),
+                                search_and_download(query, download=True, on_track_found=track_found),
                                 timeout=_MUSIC_SEARCH_TIMEOUT
                             )
 
-                    st.current_info = info
+                    if selected_track and info.get("id") != selected_track.get("id"):
+                        raise RuntimeError("The selected track could not be loaded.")
                     title = info.get('title', title)
                 except Exception as e:
-                    if text_channel:
-                        await text_channel.send(f"❌ Could not load track: {e}")
+                    if my_gen != st.load_generation:
+                        return
+                    message = f"❌ Could not load track: {e}"[:2000]
+                    if text_channel and not await load_status.finish(content=message):
+                        await text_channel.send(message)
                     self._advance(guild.id)
                     return
-
-            st.current_file = audio_path
 
             # If skip/!play superseded this queued-track load, do not start playback.
             # Note: skip()/_advance already manage is_loading for the new load, so
@@ -772,6 +824,7 @@ class Music(commands.Cog):
                     announce_channel=text_channel,
                     announce_text=status_message,
                     announce_embed=embed,
+                    load_status=load_status,
                     my_gen=my_gen,
                 )
             else:
@@ -779,8 +832,11 @@ class Music(commands.Cog):
                 if auto_advance_on_error:
                     self._advance(guild.id)
         except Exception as exc:
-            if text_channel:
-                await text_channel.send(f"\u274c Playback failed: {exc}")
+            if my_gen != st.load_generation:
+                return
+            message = f"❌ Playback failed: {exc}"[:2000]
+            if text_channel and not await load_status.finish(content=message):
+                await text_channel.send(message)
             st.current_title = None
             if auto_advance_on_error:
                 self._advance(guild.id)
@@ -789,6 +845,7 @@ class Music(commands.Cog):
             # a superseded load must not clobber a newer load's is_loading state.
             if st.load_generation == my_gen:
                 st.is_loading = False
+            await load_status.finish(content="Playback was canceled.")
 
     def _schedule_prefetch(self, guild_ref):
         guild_id = guild_ref.guild.id if hasattr(guild_ref, "guild") else guild_ref
@@ -907,7 +964,8 @@ class Music(commands.Cog):
             and (error is not None or played_for is None or played_for < 15)
         ):
             st.stream_fallback_track_id = current_id
-            query = self._track_query(st.current_info)
+            current_info = st.current_info
+            query = resolved_track_url(current_info)
             text_channel = self._get_text_channel(guild, st) if guild else None
             logger.warning(
                 "Stream ended too quickly guild=%s track=%s played_for=%s error=%s; retrying as download",
@@ -919,8 +977,14 @@ class Music(commands.Cog):
             if text_channel:
                 await text_channel.send("⚠️ Stream failed; retrying with downloaded audio.")
             try:
+                if not query:
+                    raise RuntimeError("The selected track has no video URL.")
                 info, audio_path = await search_and_download(query, download=True)
-                info["original_url"] = query
+                if my_gen != st.load_generation:
+                    return
+                if info.get("id") != current_id:
+                    raise RuntimeError("The selected track could not be downloaded.")
+                info["original_url"] = current_info.get("original_url") or query
                 info["_audio_path"] = audio_path
                 
                 embed = discord.Embed(
@@ -940,6 +1004,8 @@ class Music(commands.Cog):
                 )
                 return
             except Exception as exc:
+                if my_gen != st.load_generation:
+                    return
                 logger.warning("Downloaded fallback failed guild=%s track=%s: %s", guild_id, track_label(st.current_info), exc)
                 if text_channel:
                     await text_channel.send(f"❌ Stream fallback failed: {exc}")
@@ -1000,7 +1066,7 @@ class Music(commands.Cog):
 
         async with ctx.typing(): # <--- Added typing indicator here
             vc = ctx.voice_client
-            is_busy = vc and (vc.is_playing() or vc.is_paused() or st.is_loading)
+            is_busy = st.is_loading or (vc and (vc.is_playing() or vc.is_paused()))
             if is_busy or (vc and st.queue):
                 playlist_tracks = None
                 if "open.spotify.com" in query and ("/playlist/" in query or "/album/" in query):
@@ -1049,7 +1115,7 @@ class Music(commands.Cog):
                 # stale value we would skip _advance() and leave the freshly
                 # queued song sitting there forever.
                 vc = ctx.voice_client
-                still_busy = vc and (vc.is_playing() or vc.is_paused() or st.is_loading)
+                still_busy = st.is_loading or (vc and (vc.is_playing() or vc.is_paused()))
                 if not still_busy:
                     logger.info("Queue branch starting playback immediately guild=%s (nothing playing)", ctx.guild.id)
                     self._advance(ctx.guild.id)
@@ -1063,6 +1129,12 @@ class Music(commands.Cog):
             my_gen = st.load_generation + 1
             st.load_generation = my_gen
             st.is_loading = True
+            load_status = TrackLoadStatus(ctx.channel)
+
+            def track_found(found_info):
+                if my_gen == st.load_generation:
+                    load_status.found(found_info)
+
             voice_start = time.perf_counter()
             voice_task = asyncio.create_task(self._ensure_voice(ctx))
             try:
@@ -1073,50 +1145,32 @@ class Music(commands.Cog):
                 if "open.spotify.com" in query and ("/playlist/" in query or "/album/" in query):
                     playlist_tracks = await extract_spotify_metadata(query)
 
-                if isinstance(playlist_tracks, list) and playlist_tracks:
-                    logger.info("Spotify playlist detected with %d tracks, loading first one.", len(playlist_tracks))
-                    # Resolve first track immediately using a stream URL so playback starts faster.
-                    info, audio_path = await search_and_download(playlist_tracks[0], download=False)
-                    info['original_url'] = playlist_tracks[0]
-                    info['_audio_path'] = audio_path
-
-                    # Add remaining tracks as placeholders (will be resolved when played)
-                    for track_query in playlist_tracks[1:50]:
-                        st.queue.append({
-                            'title': track_query,
-                            'original_url': track_query,
-                        })
-
-                    added_msg = f"\U0001f4cb Added **{len(playlist_tracks[:50])}** tracks from Spotify."
-                else:
-                    # Single track or normal search
-                    s_dl = time.perf_counter()
-                    try:
-                        info, audio_path = await asyncio.wait_for(
-                            search_and_download(query, download=not _FAST_START_STREAMING),
-                            timeout=_MUSIC_SEARCH_TIMEOUT
-                        )
-                    except asyncio.TimeoutError:
-                        raise Exception(f"Search timed out after {_MUSIC_SEARCH_TIMEOUT} seconds.")
-                    except Exception:
-                        if not _FAST_START_STREAMING:
-                            raise
-                        logger.warning("Fast-start stream failed, retrying with download query=%r", query, exc_info=True)
-                        info, audio_path = await asyncio.wait_for(
-                            search_and_download(query, download=True),
-                            timeout=45.0
-                        )
-                    elapsed = time.perf_counter() - s_dl
-                    logger.info(
-                        "Search+%s guild=%s took %.2fs",
-                        "download" if not _FAST_START_STREAMING else "stream",
-                        ctx.guild.id,
-                        elapsed,
+                playlist = playlist_tracks[:50] if isinstance(playlist_tracks, list) else []
+                lookup_query = playlist[0] if playlist else query
+                s_dl = time.perf_counter()
+                try:
+                    info, audio_path = await asyncio.wait_for(
+                        search_and_download(lookup_query, download=not _FAST_START_STREAMING, on_track_found=track_found),
+                        timeout=_MUSIC_SEARCH_TIMEOUT,
                     )
-
-                    info['original_url'] = query
-                    info['_audio_path'] = audio_path
-                    added_msg = None
+                except asyncio.TimeoutError:
+                    raise RuntimeError(f"Search timed out after {_MUSIC_SEARCH_TIMEOUT} seconds.")
+                except Exception:
+                    if not _FAST_START_STREAMING:
+                        raise
+                    logger.warning("Fast-start stream failed, retrying with download query=%r", lookup_query, exc_info=True)
+                    info, audio_path = await asyncio.wait_for(
+                        search_and_download(lookup_query, download=True, on_track_found=track_found),
+                        timeout=45.0,
+                    )
+                logger.info(
+                    "Search+%s guild=%s took %.2fs",
+                    "download" if not _FAST_START_STREAMING else "stream",
+                    ctx.guild.id,
+                    time.perf_counter() - s_dl,
+                )
+                info["original_url"] = lookup_query
+                info["_audio_path"] = audio_path
 
                 voice_ok = await voice_task
                 logger.info(
@@ -1146,10 +1200,16 @@ class Music(commands.Cog):
                 if not voice_ok:
                     return
 
-                if is_busy_now or st.queue:
+                queue_first_track = is_busy_now or bool(st.queue)
+                if queue_first_track:
                     st.queue.append(info)
+                st.queue.extend({"title": title, "original_url": title} for title in playlist[1:])
+                added_msg = f"📋 Added **{len(playlist)}** tracks from Spotify." if playlist else None
+
+                if queue_first_track:
                     if added_msg:
-                        await ctx.send(added_msg)
+                        if not await load_status.finish(content=added_msg):
+                            await ctx.send(added_msg)
                     else:
                         pos = len(st.queue)
                         embed = discord.Embed(
@@ -1163,23 +1223,30 @@ class Music(commands.Cog):
                         if info.get('duration'):
                             m, s = divmod(int(info['duration']), 60)
                             embed.add_field(name="Duration", value=f"{m:d}:{s:02d}", inline=True)
-                        await ctx.send(embed=embed)
+                        if not await load_status.finish(embed=embed):
+                            await ctx.send(embed=embed)
                     
                     if not is_busy_now:
                         self._advance(ctx.guild.id)
                     else:
                         self._schedule_prefetch(ctx)
                 else:
+                    await self._play_track(ctx, info, ensure_voice=False, load_status=load_status)
                     if added_msg:
                         await ctx.send(added_msg)
-                    await self._play_track(ctx, info, ensure_voice=False)
 
             except Exception as e:
                 if not voice_task.done():
                     voice_task.cancel()
-                st.is_loading = False  # don't leave the guild in a stuck "loading" state
+                if st.load_generation != my_gen:
+                    return
+                st.is_loading = False
                 logger.exception("Error loading track guild=%s query=%r: %s", ctx.guild.id, query, e)
-                return await ctx.send(f"\u274c Could not load track: {e}")
+                message = f"❌ Could not load track: {e}"[:2000]
+                if not await load_status.finish(content=message):
+                    await ctx.send(message)
+            finally:
+                await load_status.finish(content="Playback was canceled.")
             
 
 
@@ -1222,7 +1289,7 @@ class Music(commands.Cog):
                     self._schedule_prefetch(ctx)
             else:
                 # If nothing is playing, just use regular play logic
-                await self.play(ctx, query=query)
+                await self.play(ctx, query=self._track_query(queued_info) or query)
                 
         except Exception as e:
             if 'searching_msg' in locals():

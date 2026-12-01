@@ -4,9 +4,14 @@ import glob
 import logging
 import os
 import re
+import shutil
 import tempfile
+import threading
 import time
+from collections.abc import Callable
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 
 import aiohttp
 import yt_dlp
@@ -20,16 +25,23 @@ DEFAULT_USER_AGENT = os.getenv(
 )
 os.makedirs(TEMP_DIR, exist_ok=True)
 logger = logging.getLogger("discordbot.music")
+_AUDIO_EXTENSIONS = ("opus", "m4a", "webm", "mp4", "mp3", "ogg", "wav", "aac", "flac", "mkv", "mka", "3gp")
+_AUDIO_CACHE_BYTES = max(1, int(os.getenv("MUSIC_CACHE_MAX_MB", "256"))) * 1024 * 1024
+_AUDIO_CACHE_LOCK = threading.RLock()
 
 
 class DownloadTimingPP(PostProcessor):
     """Mark when yt-dlp has selected a format and is about to download it."""
 
-    started_at: float | None = None
+    def __init__(self, track_found):
+        super().__init__()
+        self.started_at: float | None = None
+        self.track_found = track_found
 
     def run(self, information):
         if self.started_at is None:
             self.started_at = time.perf_counter()
+            self.track_found(information)
         return [], information
 
 
@@ -65,6 +77,7 @@ YDL_OPTIONS_FAST = {
     "playlist_items": "1",
     "noprogress": True,
     "no_part": True,
+    "updatetime": False,  # Keep local cache timestamps for eviction.
     # 512KB buffer — critical for high-latency (cross-Pacific) connections
     # The default 16KB causes FFmpeg buffer starvation and audible stuttering
     "buffersize": 524288,
@@ -81,13 +94,16 @@ _info_cache: dict[str, tuple[float, dict]] = {}
 _info_cache_lock = asyncio.Lock()
 _inflight_queries: dict[str, asyncio.Future] = {}
 _inflight_queries_lock = asyncio.Lock()
-_INFO_CACHE_TTL = 3600
+_INFO_CACHE_TTL = 86400
+_INFO_CACHE_MAX_KEYS = 512
+_CACHE_INFO_FIELDS = ("id", "title", "duration", "thumbnail", "uploader", "webpage_url", "extractor_key", "ie_key", "ext")
 
 
 def normalize_query(value: str | None) -> str | None:
     if not value:
         return None
-    return value.strip().lower()
+    value = value.strip()
+    return value if is_url_query(value) else value.casefold()
 
 
 def clone_info(info: dict) -> dict:
@@ -222,7 +238,7 @@ YDL_CLIENT_FALLBACKS = [
 def build_ydl_options(base_options: dict) -> dict:
     auth_cfg = get_yt_dlp_auth_config()
     options = {
-        **base_options,
+        **deepcopy(base_options),
         **auth_cfg,
     }
 
@@ -246,25 +262,26 @@ def build_ydl_options(base_options: dict) -> dict:
     return options
 
 
-async def read_cached_info(keys: list[str]) -> dict | None:
+async def read_cached_info(keys: list[str | None]) -> dict | None:
     now = time.monotonic()
     async with _info_cache_lock:
         for key in keys:
             cached = _info_cache.get(key)
             if cached and now - cached[0] < _INFO_CACHE_TTL:
+                _info_cache.pop(key)
+                _info_cache[key] = (now, cached[1])
                 return clone_info(cached[1])
     return None
 
 
 async def store_cached_info(info: dict, *keys: str | None):
     now = time.monotonic()
-    cached_info = clone_info(info)
+    cached_info = {key: info[key] for key in _CACHE_INFO_FIELDS if key in info}
     cache_keys = {normalize_query(key) for key in keys}
     cache_keys.update(
         {
             normalize_query(info.get("id")),
             normalize_query(info.get("webpage_url")),
-            normalize_query(info.get("original_url")),
             normalize_query(info.get("title")),
         }
     )
@@ -274,21 +291,25 @@ async def store_cached_info(info: dict, *keys: str | None):
             _info_cache.pop(key, None)
         for key in cache_keys:
             if key:
+                _info_cache.pop(key, None)
                 _info_cache[key] = (now, cached_info)
+        while len(_info_cache) > _INFO_CACHE_MAX_KEYS:
+            _info_cache.pop(next(iter(_info_cache)))
 
 
-def get_audio_path(video_id: str) -> str | None:
-    patterns = [
-        os.path.join(TEMP_DIR, f"{video_id}.opus"),
-        os.path.join(TEMP_DIR, f"{video_id}.m4a"),
-        os.path.join(TEMP_DIR, f"{video_id}.webm"),
-        os.path.join(TEMP_DIR, f"{video_id}.mp4"),
-        os.path.join(TEMP_DIR, f"{video_id}.*"),
-    ]
-    for pattern in patterns:
-        matches = glob.glob(pattern)
-        if matches:
-            return matches[0]
+def get_audio_path(video_id: str, extension: str | None = None) -> str | None:
+    if not video_id or os.path.basename(video_id) != video_id:
+        return None
+    extensions = (extension, *_AUDIO_EXTENSIONS) if extension and extension.isalnum() else _AUDIO_EXTENSIONS
+    with _AUDIO_CACHE_LOCK:
+        for candidate in extensions:
+            path = os.path.join(TEMP_DIR, f"{video_id}.{candidate}")
+            try:
+                if os.path.isfile(path) and os.path.getsize(path) > 0:
+                    os.utime(path, None)
+                    return path
+            except FileNotFoundError:
+                continue
     return None
 
 
@@ -300,18 +321,45 @@ def cleanup_all():
             pass
 
 
-def cleanup_stale_audio_files(max_age_seconds: int = 7200):
+def cleanup_stale_audio_files(max_age_seconds: int = 86400):
+    """Keep recently used files and evict oldest completed downloads first."""
     now = time.time()
-    for path in glob.glob(os.path.join(TEMP_DIR, "*")):
-        try:
-            if os.path.isfile(path) and now - os.path.getmtime(path) > max_age_seconds:
-                os.remove(path)
-        except Exception:
-            pass
+    with _AUDIO_CACHE_LOCK, os.scandir(TEMP_DIR) as entries:
+        files = []
+        for entry in entries:
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    stat = entry.stat(follow_symlinks=False)
+                    files.append((stat.st_mtime, stat.st_size, entry.path))
+                elif entry.name.startswith("download-") and entry.is_dir(follow_symlinks=False):
+                    if now - entry.stat(follow_symlinks=False).st_mtime > 86400:
+                        shutil.rmtree(entry.path, ignore_errors=True)
+            except FileNotFoundError:
+                continue
+        total = sum(size for _, size, _ in files)
+        for modified, size, path in sorted(files):
+            age = now - modified
+            if age < 30 or (age <= max_age_seconds and total <= _AUDIO_CACHE_BYTES):
+                break
+            try:
+                os.unlink(path)
+                total -= size
+            except OSError as exc:
+                logger.debug("Could not evict cached audio %s: %s", path, exc)
 
 
 def is_url_query(query: str) -> bool:
     return query.startswith(("http://", "https://"))
+
+
+def resolved_track_url(info: dict) -> str | None:
+    webpage = info.get("webpage_url")
+    if webpage and is_url_query(webpage):
+        return webpage
+    extractor = info.get("extractor_key") or info.get("ie_key") or ""
+    if extractor.casefold() == "youtube" and info.get("id"):
+        return f"https://www.youtube.com/watch?v={info['id']}"
+    return None
 
 
 def _playable_reject_reason(info: dict | None) -> str:
@@ -358,8 +406,19 @@ def first_playable_video(entries) -> dict | None:
     return None
 
 
-async def search_and_download(query: str, *, refresh: bool = False, download: bool = True) -> tuple[dict, str]:
+async def search_and_download(
+    query: str, *, refresh: bool = False, download: bool = True,
+    on_track_found: Callable[[dict], None] | None = None,
+) -> tuple[dict, str]:
     original_query = query
+    if not refresh:
+        cached = await read_cached_info([normalize_query(query)])
+        if cached and cached.get("id"):
+            existing_path = get_audio_path(cached["id"], cached.get("ext"))
+            if existing_path:
+                logger.info("yt-dlp timing cache=hit video_id=%s", cached["id"])
+                return cached, existing_path
+
     is_spotify = "open.spotify.com" in query
     if is_spotify:
         metadata = await extract_spotify_metadata(query)
@@ -375,15 +434,12 @@ async def search_and_download(query: str, *, refresh: bool = False, download: bo
 
     normalized = normalize_query(query)
 
-    if not refresh:
-        cache_lookup = [normalized] if normalized else []
-        if is_spotify:
-            cache_lookup.append(normalize_query(original_query))
-
-        cached = await read_cached_info(cache_lookup)
+    if not refresh and is_spotify:
+        cached = await read_cached_info([normalized])
         if cached and cached.get("id"):
-            existing_path = get_audio_path(cached["id"])
+            existing_path = get_audio_path(cached["id"], cached.get("ext"))
             if existing_path:
+                await store_cached_info(cached, original_query)
                 logger.info("yt-dlp timing cache=hit video_id=%s", cached["id"])
                 return cached, existing_path
 
@@ -405,11 +461,21 @@ async def search_and_download(query: str, *, refresh: bool = False, download: bo
         loop = asyncio.get_running_loop()
 
         def do_extract():
+            selected: dict | None = None
             search_query = query
             # Skip auto-appending "audio" if the user is already being specific about the version
             # or if they are already looking for a cover/piano version.
             if not is_url_query(query) and not re.search(r"\b(audio|lyrics|song|official|music|mv|video|original|origin|cover|piano|remix)\b", query, re.I):
                 search_query = f"{query} audio"
+
+            def track_found(info: dict):
+                nonlocal selected
+                if selected and selected.get("id") != info.get("id"):
+                    raise RuntimeError("The selected track could not be downloaded.")
+                if selected is None:
+                    selected = {key: info[key] for key in _CACHE_INFO_FIELDS if key in info}
+                    if on_track_found is not None:
+                        loop.call_soon_threadsafe(on_track_found, clone_info(selected))
 
             def extract_with_options(extract_query: str, *, should_download: bool, playlist_items: str = "1", player_clients: list[str] | None = None):
                 opts = build_ydl_options(YDL_OPTIONS_FAST)
@@ -422,24 +488,29 @@ async def search_and_download(query: str, *, refresh: bool = False, download: bo
                     opts["default_search"] = "auto"
 
                 started_at = time.perf_counter()
-                timing = DownloadTimingPP() if should_download else None
+                timing = DownloadTimingPP(track_found) if should_download else None
                 outcome = "error"
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    if timing is not None:
-                        ydl.add_post_processor(timing, when="before_dl")
-                    try:
-                        info = ydl.extract_info(extract_query, download=should_download)
-                        outcome = "ok"
-                        return info
-                    finally:
-                        finished_at = time.perf_counter()
-                        download_started = timing.started_at if timing is not None else None
-                        extraction_elapsed = (download_started if download_started is not None else finished_at) - started_at
-                        download_phase = f"{finished_at - download_started:.2f}s" if download_started is not None else "none"
-                        logger.info(
-                            "yt-dlp timing input=%s client=%s outcome=%s extraction=%.2fs download_phase=%s",
-                            "url" if direct_url else "search", player_clients, outcome, extraction_elapsed, download_phase,
-                        )
+                staging = tempfile.TemporaryDirectory(prefix="download-", dir=TEMP_DIR) if should_download else nullcontext()
+                with staging as staging_dir:
+                    if staging_dir:
+                        opts["outtmpl"] = "%(id)s.%(ext)s"
+                        opts["paths"] = {"home": TEMP_DIR, "temp": staging_dir}
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        try:
+                            if timing is not None:
+                                ydl.add_post_processor(timing, when="before_dl")
+                            info = ydl.extract_info(extract_query, download=should_download)
+                            outcome = "ok"
+                            return info
+                        finally:
+                            finished_at = time.perf_counter()
+                            download_started = timing.started_at if timing is not None else None
+                            extraction_elapsed = (download_started if download_started is not None else finished_at) - started_at
+                            download_phase = f"{finished_at - download_started:.2f}s" if download_started is not None else "none"
+                            logger.info(
+                                "yt-dlp timing input=%s client=%s outcome=%s extraction=%.2fs download_phase=%s",
+                                "url" if direct_url else "search", player_clients, outcome, extraction_elapsed, download_phase,
+                            )
 
             def normalize_extracted_info(info: dict | None) -> dict:
                 if info and "entries" in info:
@@ -452,46 +523,42 @@ async def search_and_download(query: str, *, refresh: bool = False, download: bo
 
             def result_from_info(info: dict) -> tuple[dict, str]:
                 if download:
-                    path = get_audio_path(info["id"])
+                    path = get_audio_path(info["id"], info.get("ext"))
                     if not path:
                         raise FileNotFoundError(f"Download finished but file not found for {info.get('id')}")
+                    cleanup_stale_audio_files()
                     return info, path
                 return info, info["url"]
 
             def try_extract(client_idx: int = 0):
                 clients = YDL_CLIENT_FALLBACKS[client_idx]
-                logger.info("Trying yt-dlp with player_client=%s query=%r", clients, query)
+                target = (resolved_track_url(selected) if selected else None) or (query if is_url_query(query) else search_query)
+                logger.info("Trying yt-dlp with player_client=%s query=%r", clients, target)
                 try:
-                    if is_url_query(query):
-                        info = normalize_extracted_info(
-                            extract_with_options(query, should_download=download, player_clients=clients)
-                        )
-                        return result_from_info(info)
-
                     info = normalize_extracted_info(
-                        extract_with_options(search_query, should_download=download, player_clients=clients)
+                        extract_with_options(target, should_download=download, player_clients=clients)
                     )
                     return result_from_info(info)
                 except FileNotFoundError as exc:
                     logger.warning("yt-dlp no audio file query=%r: %s", query, exc)
-                    if is_url_query(query):
+                    if selected or is_url_query(query):
                         raise
-                    return try_fallback_search(clients=clients)
+                    return try_fallback_search(clients=clients, client_idx=client_idx)
                 except Exception as exc:
                     err_msg = str(exc)
                     if "403" in err_msg or "Forbidden" in err_msg or "page needs to be reloaded" in err_msg or "not a bot" in err_msg or "format is not available" in err_msg:
-                        if client_idx < len(YDL_CLIENT_FALLBACKS) - 1:
+                        if client_idx < len(YDL_CLIENT_FALLBACKS) - 1 and (not selected or is_url_query(target) or resolved_track_url(selected)):
                             logger.warning("yt-dlp %s with client=%s query=%r, trying next client", exc, clients, query)
                             return try_extract(client_idx + 1)
                         raise
-                    if is_url_query(query):
+                    if selected or is_url_query(query):
                         raise
                     if "Sign in to confirm your age" in err_msg or "confirm your age" in err_msg:
                         retry_query = f"{query} lyrics" if "lyrics" not in query.lower() else f"{query} audio"
                         logger.info("Age restriction detected for %r. Retrying with: %r", query, retry_query)
-                        return try_fallback_search(custom_query=retry_query, clients=clients)
+                        return try_fallback_search(custom_query=retry_query, clients=clients, client_idx=client_idx)
                     logger.warning("yt-dlp result not playable query=%r: %s", query, exc)
-                    return try_fallback_search(clients=clients)
+                    return try_fallback_search(clients=clients, client_idx=client_idx)
 
             def try_fallback_search(custom_query: str = None, clients: list[str] | None = None, client_idx: int = 0):
                 target_query = custom_query or search_query
@@ -524,9 +591,7 @@ async def search_and_download(query: str, *, refresh: bool = False, download: bo
                         logger.warning("No playable results with client=%s query=%r, trying next client %s", clients, target_query, nxt)
                         return try_fallback_search(custom_query=custom_query, clients=nxt, client_idx=client_idx + 1)
                     raise Exception("No playable video results found.")
-                video_query = info.get("webpage_url") or info.get("original_url")
-                if not video_query and info.get("ie_key") == "Youtube":
-                    video_query = f"https://www.youtube.com/watch?v={info['id']}"
+                video_query = resolved_track_url(info) or info.get("original_url")
                 if not video_query:
                     video_query = info.get("url")
                 if not video_query:
@@ -546,6 +611,9 @@ async def search_and_download(query: str, *, refresh: bool = False, download: bo
 
         future.set_result((clone_info(info), result_path))
         return info, result_path
+    except asyncio.CancelledError:
+        future.cancel()
+        raise
     except Exception as exc:
         logger.warning("yt-dlp extraction failed query=%r refresh=%s download=%s: %s", query, refresh, download, exc)
         future.set_exception(exc)
