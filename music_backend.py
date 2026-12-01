@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import aiohttp
 import yt_dlp
+from yt_dlp.postprocessor.common import PostProcessor
 
 TEMP_DIR = os.path.join(tempfile.gettempdir(), "discord_music")
 DEFAULT_COOKIE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt")
@@ -19,6 +20,18 @@ DEFAULT_USER_AGENT = os.getenv(
 )
 os.makedirs(TEMP_DIR, exist_ok=True)
 logger = logging.getLogger("discordbot.music")
+
+
+class DownloadTimingPP(PostProcessor):
+    """Mark when yt-dlp has selected a format and is about to download it."""
+
+    started_at: float | None = None
+
+    def run(self, information):
+        if self.started_at is None:
+            self.started_at = time.perf_counter()
+        return [], information
+
 
 YDL_OPTIONS_FAST = {
     "format": "bestaudio/best[ext=mp4]/18/best",
@@ -371,6 +384,7 @@ async def search_and_download(query: str, *, refresh: bool = False, download: bo
         if cached and cached.get("id"):
             existing_path = get_audio_path(cached["id"])
             if existing_path:
+                logger.info("yt-dlp timing cache=hit video_id=%s", cached["id"])
                 return cached, existing_path
 
     inflight_key = f"refresh:{normalized}:{download}" if refresh else f"{normalized or query}:{download}"
@@ -403,10 +417,29 @@ async def search_and_download(query: str, *, refresh: bool = False, download: bo
                 opts["playlist_items"] = playlist_items
                 if player_clients:
                     opts.setdefault("extractor_args", {}).setdefault("youtube", {})["player_client"] = player_clients
-                if is_url_query(extract_query):
+                direct_url = is_url_query(extract_query)
+                if direct_url:
                     opts["default_search"] = "auto"
+
+                started_at = time.perf_counter()
+                timing = DownloadTimingPP() if should_download else None
+                outcome = "error"
                 with yt_dlp.YoutubeDL(opts) as ydl:
-                    return ydl.extract_info(extract_query, download=should_download)
+                    if timing is not None:
+                        ydl.add_post_processor(timing, when="before_dl")
+                    try:
+                        info = ydl.extract_info(extract_query, download=should_download)
+                        outcome = "ok"
+                        return info
+                    finally:
+                        finished_at = time.perf_counter()
+                        download_started = timing.started_at if timing is not None else None
+                        extraction_elapsed = (download_started if download_started is not None else finished_at) - started_at
+                        download_phase = f"{finished_at - download_started:.2f}s" if download_started is not None else "none"
+                        logger.info(
+                            "yt-dlp timing input=%s client=%s outcome=%s extraction=%.2fs download_phase=%s",
+                            "url" if direct_url else "search", player_clients, outcome, extraction_elapsed, download_phase,
+                        )
 
             def normalize_extracted_info(info: dict | None) -> dict:
                 if info and "entries" in info:
