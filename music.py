@@ -106,33 +106,6 @@ class MusicControlView(discord.ui.View):
 
 # ── Per-guild state ────────────────────────────────────────────────────────────
 
-class TrackLoadStatus:
-    def __init__(self, channel):
-        self.channel = channel
-        self.message_task: asyncio.Task | None = None
-        self.finished = False
-
-    def found(self, info: dict):
-        if self.channel and self.message_task is None and not self.finished:
-            title = discord.utils.escape_markdown(info.get("title") or "Unknown track")[:1800]
-            self.message_task = asyncio.create_task(self.channel.send(
-                f"🔎 Found **{title}**. Loading audio…", allowed_mentions=discord.AllowedMentions.none(),
-            ))
-
-    async def finish(self, *, content=None, embed=None, view=None) -> bool:
-        if self.finished:
-            return False
-        self.finished = True
-        if self.message_task is None:
-            return False
-        try:
-            message = await self.message_task
-            await message.edit(content=content, embed=embed, view=view)
-            return True
-        except discord.HTTPException:
-            return False
-
-
 class GuildState:
     def __init__(self):
         self.queue: deque[dict] = deque()
@@ -431,7 +404,6 @@ class Music(commands.Cog):
         announce_channel=None,
         announce_text: str | None = None,
         announce_embed: discord.Embed | None = None,
-        load_status: TrackLoadStatus | None = None,
         seek_seconds: int = 0,
         my_gen: int | None = None,
     ):
@@ -478,8 +450,6 @@ class Music(commands.Cog):
         if announce_channel and (announce_embed or announce_text):
             view = MusicControlView(self.bot, guild.id)
             try:
-                if load_status and await load_status.finish(content=announce_text, embed=announce_embed, view=view):
-                    return
                 await announce_channel.send(content=announce_text, embed=announce_embed, view=view)
             except discord.HTTPException:
                 logger.warning("Could not announce playback guild=%s", guild.id, exc_info=True)
@@ -702,14 +672,13 @@ class Music(commands.Cog):
             logger.exception("Voice connection failed guild=%s: %s", ctx.guild.id, exc)
             return False
 
-    async def _play_track(self, ctx: commands.Context, info: dict, *, ensure_voice: bool = True, load_status=None):
+    async def _play_track(self, ctx: commands.Context, info: dict, *, ensure_voice: bool = True):
         self._remember_context(ctx)
         await self._play_track_for_guild(
             ctx.guild,
             info,
             text_channel=ctx.channel,
             ensure_voice=ensure_voice,
-            load_status=load_status,
         )
 
     async def _play_track_for_guild(
@@ -720,7 +689,6 @@ class Music(commands.Cog):
         text_channel=None,
         ensure_voice: bool = True,
         status_message: str | None = None,
-        load_status: TrackLoadStatus | None = None,
         auto_advance_on_error: bool = True,
     ):
         """Start playing a track. Uses cached file or fast stream URL.
@@ -747,14 +715,12 @@ class Music(commands.Cog):
         title = info.get('title', 'Unknown')
         my_gen = st.load_generation + 1
         st.load_generation = my_gen
-        load_status = load_status or TrackLoadStatus(text_channel)
         selected_track = info if info.get("id") else None
 
-        def track_found(found_info):
+        def remember_selected_track(found_info):
             nonlocal selected_track
-            if my_gen == st.load_generation:
-                selected_track = selected_track or found_info
-                load_status.found(selected_track)
+            if selected_track is None and my_gen == st.load_generation:
+                selected_track = found_info
 
         try:
             # Use local file if available, otherwise resolve a stream/file for playback.
@@ -762,11 +728,9 @@ class Music(commands.Cog):
             if not audio_path or (not audio_path.startswith("http") and not os.path.exists(audio_path)):
                 try:
                     query = self._track_query(info)
-                    if resolved_track_url(info):
-                        track_found(info)
                     try:
                         info, audio_path = await asyncio.wait_for(
-                            search_and_download(query, download=not _FAST_START_STREAMING, on_track_found=track_found),
+                            search_and_download(query, download=not _FAST_START_STREAMING, on_track_found=remember_selected_track),
                             timeout=45.0
                         )
                     except Exception as e:
@@ -783,7 +747,7 @@ class Music(commands.Cog):
                         else:
                             logger.warning("Fast-start stream failed for track, falling back to download: %s", e)
                             info, audio_path = await asyncio.wait_for(
-                                search_and_download(query, download=True, on_track_found=track_found),
+                                search_and_download(query, download=True, on_track_found=remember_selected_track),
                                 timeout=_MUSIC_SEARCH_TIMEOUT
                             )
 
@@ -794,7 +758,7 @@ class Music(commands.Cog):
                     if my_gen != st.load_generation:
                         return
                     message = f"❌ Could not load track: {e}"[:2000]
-                    if text_channel and not await load_status.finish(content=message):
+                    if text_channel:
                         await text_channel.send(message)
                     self._advance(guild.id)
                     return
@@ -824,7 +788,6 @@ class Music(commands.Cog):
                     announce_channel=text_channel,
                     announce_text=status_message,
                     announce_embed=embed,
-                    load_status=load_status,
                     my_gen=my_gen,
                 )
             else:
@@ -835,7 +798,7 @@ class Music(commands.Cog):
             if my_gen != st.load_generation:
                 return
             message = f"❌ Playback failed: {exc}"[:2000]
-            if text_channel and not await load_status.finish(content=message):
+            if text_channel:
                 await text_channel.send(message)
             st.current_title = None
             if auto_advance_on_error:
@@ -845,7 +808,6 @@ class Music(commands.Cog):
             # a superseded load must not clobber a newer load's is_loading state.
             if st.load_generation == my_gen:
                 st.is_loading = False
-            await load_status.finish(content="Playback was canceled.")
 
     def _schedule_prefetch(self, guild_ref):
         guild_id = guild_ref.guild.id if hasattr(guild_ref, "guild") else guild_ref
@@ -1064,7 +1026,7 @@ class Music(commands.Cog):
         self._remember_context(ctx)
         logger.info("Play command guild=%s user=%s query=%r", ctx.guild.id, ctx.author.id, query)
 
-        async with ctx.typing(): # <--- Added typing indicator here
+        async with ctx.typing():
             vc = ctx.voice_client
             is_busy = st.is_loading or (vc and (vc.is_playing() or vc.is_paused()))
             if is_busy or (vc and st.queue):
@@ -1123,18 +1085,11 @@ class Music(commands.Cog):
                     self._schedule_prefetch(ctx)
                 return
 
-            # This block used to have `searching_msg = await ctx.send(...)`, which is now handled by ctx.typing()
             # Mark as loading from the START (not after search) so that a second !play or !skip
             # during the ~10s search doesn't race a parallel search or lose track of the pending load.
             my_gen = st.load_generation + 1
             st.load_generation = my_gen
             st.is_loading = True
-            load_status = TrackLoadStatus(ctx.channel)
-
-            def track_found(found_info):
-                if my_gen == st.load_generation:
-                    load_status.found(found_info)
-
             voice_start = time.perf_counter()
             voice_task = asyncio.create_task(self._ensure_voice(ctx))
             try:
@@ -1150,7 +1105,7 @@ class Music(commands.Cog):
                 s_dl = time.perf_counter()
                 try:
                     info, audio_path = await asyncio.wait_for(
-                        search_and_download(lookup_query, download=not _FAST_START_STREAMING, on_track_found=track_found),
+                        search_and_download(lookup_query, download=not _FAST_START_STREAMING),
                         timeout=_MUSIC_SEARCH_TIMEOUT,
                     )
                 except asyncio.TimeoutError:
@@ -1160,7 +1115,7 @@ class Music(commands.Cog):
                         raise
                     logger.warning("Fast-start stream failed, retrying with download query=%r", lookup_query, exc_info=True)
                     info, audio_path = await asyncio.wait_for(
-                        search_and_download(lookup_query, download=True, on_track_found=track_found),
+                        search_and_download(lookup_query, download=True),
                         timeout=45.0,
                     )
                 logger.info(
@@ -1208,8 +1163,7 @@ class Music(commands.Cog):
 
                 if queue_first_track:
                     if added_msg:
-                        if not await load_status.finish(content=added_msg):
-                            await ctx.send(added_msg)
+                        await ctx.send(added_msg)
                     else:
                         pos = len(st.queue)
                         embed = discord.Embed(
@@ -1223,15 +1177,14 @@ class Music(commands.Cog):
                         if info.get('duration'):
                             m, s = divmod(int(info['duration']), 60)
                             embed.add_field(name="Duration", value=f"{m:d}:{s:02d}", inline=True)
-                        if not await load_status.finish(embed=embed):
-                            await ctx.send(embed=embed)
+                        await ctx.send(embed=embed)
                     
                     if not is_busy_now:
                         self._advance(ctx.guild.id)
                     else:
                         self._schedule_prefetch(ctx)
                 else:
-                    await self._play_track(ctx, info, ensure_voice=False, load_status=load_status)
+                    await self._play_track(ctx, info, ensure_voice=False)
                     if added_msg:
                         await ctx.send(added_msg)
 
@@ -1243,10 +1196,7 @@ class Music(commands.Cog):
                 st.is_loading = False
                 logger.exception("Error loading track guild=%s query=%r: %s", ctx.guild.id, query, e)
                 message = f"❌ Could not load track: {e}"[:2000]
-                if not await load_status.finish(content=message):
-                    await ctx.send(message)
-            finally:
-                await load_status.finish(content="Playback was canceled.")
+                await ctx.send(message)
             
 
 
