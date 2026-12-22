@@ -15,6 +15,7 @@ from copy import deepcopy
 
 import aiohttp
 import yt_dlp
+from yt_dlp.extractor.youtube import YoutubeIE
 from yt_dlp.postprocessor.common import PostProcessor
 
 TEMP_DIR = os.path.join(tempfile.gettempdir(), "discord_music")
@@ -443,7 +444,7 @@ async def search_and_download(
                     if on_track_found is not None:
                         loop.call_soon_threadsafe(on_track_found, clone_info(selected))
 
-            def extract_with_options(extract_query: str, *, flat_search: bool = False):
+            def extract_with_options(extract_query: str, *, flat_search: bool = False, client: str | None = None):
                 opts = build_ydl_options(YDL_OPTIONS_FAST)
                 should_download = download and not flat_search
                 opts["skip_download"] = not should_download
@@ -451,6 +452,8 @@ async def search_and_download(
                     opts.update(extract_flat=True, lazy_playlist=False, playlist_items="1:5")
                 else:
                     opts["default_search"] = "auto"
+                    if client:
+                        opts["extractor_args"]["youtube"]["player_client"] = [client]
 
                 started_at = time.perf_counter()
                 timing = DownloadTimingPP(track_found) if should_download else None
@@ -473,8 +476,8 @@ async def search_and_download(
                             extraction_elapsed = (download_started if download_started is not None else finished_at) - started_at
                             download_phase = f"{finished_at - download_started:.2f}s" if download_started is not None else "none"
                             logger.info(
-                                "yt-dlp timing input=%s outcome=%s extraction=%.2fs download_phase=%s",
-                                "search" if flat_search else "url", outcome, extraction_elapsed, download_phase,
+                                "yt-dlp timing input=%s client=%s outcome=%s extraction=%.2fs download_phase=%s",
+                                "search" if flat_search else "url", client or "default", outcome, extraction_elapsed, download_phase,
                             )
 
             def result_from_info(info: dict) -> tuple[dict, str]:
@@ -486,13 +489,25 @@ async def search_and_download(
                     return info, path
                 return info, info["url"]
 
-            def extract_track(url: str):
-                info = extract_with_options(url)
+            def extract_track_once(url: str, client: str | None = None):
+                info = extract_with_options(url, client=client)
                 if info and "entries" in info:
                     info = first_playable_video(info["entries"])
                 if not is_playable_video_info(info):
                     raise TrackUnavailable("No playable audio found.")
                 return result_from_info(info)
+
+            def extract_track(url: str):
+                client = os.getenv("YTDLP_PLAYER_CLIENT", "").strip().lower()
+                if client and client != "default" and YoutubeIE.suitable(url):
+                    try:
+                        return extract_track_once(url, client)
+                    except (yt_dlp.utils.DownloadError, TrackUnavailable):
+                        # Don't restart a download that's already been announced.
+                        if selected is not None:
+                            raise
+                        logger.info("YouTube client %s failed; retrying same URL with defaults", client)
+                return extract_track_once(url)
 
             if is_url_query(query):
                 return extract_track(query)
