@@ -1184,7 +1184,7 @@ class WoW(commands.Cog):
 
             except Exception as e:
                 logger.error(f"Error in guildvault command: {e}")
-                await ctx.send(f"⚠️ An error occurred: {e}")
+                await ctx.send("⚠️ I couldn't load the guild vault. Please try again later.")
 
     async def get_character_profile(self, session: aiohttp.ClientSession, name: str, realm: str) -> Optional[Dict]:
         token = await self.get_access_token(session)

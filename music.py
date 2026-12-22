@@ -37,6 +37,15 @@ _FAST_START_STREAMING = os.getenv("MUSIC_FAST_START_STREAMING", "false").strip()
 _PREFETCH_ENABLED = os.getenv("MUSIC_PREFETCH_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
 _MUSIC_SEARCH_TIMEOUT = int(os.getenv("MUSIC_SEARCH_TIMEOUT", "60")) # seconds
 
+def _track_error_message(error: Exception) -> str:
+    # Extractor and Discord exceptions can contain URLs, paths and diagnostics.
+    if isinstance(error, TimeoutError):
+        return "⏳ Loading took too long. Try again or use a direct link."
+    if isinstance(error, TrackUnavailable):
+        return "🎵 I couldn't play that track. Try another title or link."
+    return "⚠️ I couldn't load that track. Please try again later."
+
+
 def in_playback_channel(member, voice_client) -> bool:
     voice = getattr(member, "voice", None)
     return bool(voice and voice.channel and (voice_client is None or voice.channel == voice_client.channel))
@@ -720,13 +729,12 @@ class Music(commands.Cog):
             if not connected:
                 await ctx.send("\u274c Voice connection failed.")
             return connected
-        except discord.ClientException as exc:
-            await ctx.send(f"\u274c Could not join voice: {exc}")
-            logger.exception("Could not join voice guild=%s: %s", ctx.guild.id, exc)
-            return False
         except Exception as exc:
-            await ctx.send(f"\u274c Voice connection failed: {exc}")
-            logger.exception("Voice connection failed guild=%s: %s", ctx.guild.id, exc)
+            logger.exception("Voice connection failed guild=%s", ctx.guild.id)
+            if isinstance(exc, discord.Forbidden):
+                await ctx.send("🔒 Check my Connect and Speak permissions in that voice channel.")
+            else:
+                await ctx.send("⚠️ I couldn't join voice. Please try again.")
             return False
 
     async def _play_track_for_guild(
@@ -806,7 +814,8 @@ class Music(commands.Cog):
                 except Exception as e:
                     if my_gen != st.load_generation:
                         return
-                    message = f"❌ Could not load track: {e}"[:2000]
+                    logger.warning("Queued track load failed guild=%s: %s", guild.id, e)
+                    message = _track_error_message(e)
                     if text_channel:
                         await text_channel.send(message)
                     self._advance(guild.id)
@@ -853,7 +862,8 @@ class Music(commands.Cog):
         except Exception as exc:
             if my_gen != st.load_generation:
                 return
-            message = f"❌ Playback failed: {exc}"[:2000]
+            logger.exception("Playback failed guild=%s", guild.id)
+            message = "⚠️ I couldn't start playback. Please try again."
             if text_channel:
                 await text_channel.send(message)
             st.current_title = None
@@ -1028,7 +1038,7 @@ class Music(commands.Cog):
                     return
                 logger.warning("Downloaded fallback failed guild=%s track=%s: %s", guild_id, track_label(st.current_info), exc)
                 if text_channel:
-                    await text_channel.send(f"❌ Stream fallback failed: {exc}")
+                    await text_channel.send("⚠️ I couldn't resume that track.")
 
         self._advance(guild_id)
 
@@ -1178,7 +1188,7 @@ class Music(commands.Cog):
                         timeout=_MUSIC_SEARCH_TIMEOUT,
                     )
                 except asyncio.TimeoutError:
-                    raise RuntimeError(f"Search timed out after {_MUSIC_SEARCH_TIMEOUT} seconds.")
+                    raise TimeoutError(f"Search timed out after {_MUSIC_SEARCH_TIMEOUT} seconds.")
                 except Exception:
                     if not _FAST_START_STREAMING:
                         raise
@@ -1267,7 +1277,7 @@ class Music(commands.Cog):
                 st.is_loading = False
                 if not isinstance(e, TrackUnavailable):
                     logger.exception("Error loading track guild=%s query=%r: %s", ctx.guild.id, query, e)
-                message = f"❌ Could not load track: {e}"[:2000]
+                message = _track_error_message(e)
                 await progress.finish(content=message, allowed_mentions=discord.AllowedMentions.none())
             finally:
                 if not progress.finished.is_set():
@@ -1283,18 +1293,14 @@ class Music(commands.Cog):
         st = self.state(ctx.guild.id)
         self._remember_context(ctx)
         
-        searching_msg = await ctx.send(f"\ud83d\udd0d Searching for `{query}` to play next...")
-        
         try:
-            # Resolve metadata first
             if "open.spotify.com" in query and ("/playlist/" in query or "/album/" in query):
                 playlist_tracks = await extract_spotify_metadata(query)
                 if isinstance(playlist_tracks, list) and playlist_tracks:
                     query = playlist_tracks[0]
 
             queued_info = await self._queue_entry(query)
-            await searching_msg.delete()
-            
+
             vc = ctx.voice_client
             if vc and (vc.is_playing() or vc.is_paused() or st.is_loading):
                 self._cancel_prefetch(st)
@@ -1307,10 +1313,8 @@ class Music(commands.Cog):
                 await self.play(ctx, query=self._track_query(queued_info) or query)
                 
         except Exception as e:
-            if 'searching_msg' in locals():
-                await searching_msg.delete()
-            logger.exception("Error in playnext guild=%s query=%r: %s", ctx.guild.id, query, e)
-            await ctx.send(f"\u274c Could not load track: {e}")
+            logger.exception("Error in playnext guild=%s", ctx.guild.id)
+            await ctx.send(_track_error_message(e))
 
     @commands.command()
     async def skip(self, ctx, count: int = 1):
