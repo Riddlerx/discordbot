@@ -38,6 +38,14 @@ _FAST_START_STREAMING = os.getenv("MUSIC_FAST_START_STREAMING", "false").strip()
 _PREFETCH_ENABLED = os.getenv("MUSIC_PREFETCH_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
 _MUSIC_SEARCH_TIMEOUT = int(os.getenv("MUSIC_SEARCH_TIMEOUT", "60")) # seconds
 
+class MusicCheckFailure(commands.CheckFailure):
+    """Only intentionally user-facing check messages may be posted in chat."""
+
+    def __init__(self, message: str):
+        self.public_message = message
+        super().__init__(message)
+
+
 def _track_error_message(error: Exception) -> str:
     # Extractor and Discord exceptions can contain URLs, paths and diagnostics.
     if isinstance(error, TimeoutError):
@@ -180,14 +188,14 @@ class PlayProgress:
         if self.message is not None:
             try:
                 if kwargs:
-                    await self.message.edit(**kwargs)
+                    return await self.message.edit(**kwargs)
                 else:
                     await self.message.delete()
                 return
             except discord.HTTPException:
                 logger.debug("Music progress message unavailable", exc_info=True)
         if kwargs:
-            await self.channel.send(**kwargs)
+            return await self.channel.send(**kwargs)
 
 
 class GuildState:
@@ -195,6 +203,8 @@ class GuildState:
         self.queue: deque[dict] = deque()
         self.recent: deque[dict] = deque(maxlen=10)
         self.navigation: deque[dict] = deque(maxlen=10)
+        self.player_message: discord.Message | None = None
+        self.player_view: MusicControlView | None = None
         self.current_title: str | None = None
         self.current_file: str | None = None
         self.volume: float = 0.5
@@ -307,7 +317,18 @@ class Music(commands.Cog):
         st.prefetch_task = None
         st.prefetch_track = None
 
+    @staticmethod
+    def _retire_player(st: GuildState):
+        if st.player_view is not None:
+            st.player_view.stop()
+            st.player_view = None
+        if st.player_message is not None:
+            # Discord schedules delayed deletion without blocking the audio transition.
+            asyncio.create_task(st.player_message.delete(delay=1))
+            st.player_message = None
+
     def _reset_playback_state(self, st: GuildState, *, clear_queue: bool = False):
+        self._retire_player(st)
         if clear_queue:
             st.queue.clear()
         st.current_title = None
@@ -547,12 +568,20 @@ class Music(commands.Cog):
             if audio_path.startswith("http"):
                 self._schedule_current_track_download(guild.id)
 
+        self._retire_player(st)
         if announce_channel and (announce_embed or announce_text):
             view = MusicControlView(self.bot, guild.id)
             try:
                 send = progress.finish if progress else announce_channel.send
-                await send(content=announce_text, embed=announce_embed, view=view)
+                message = await send(content=announce_text, embed=announce_embed, view=view)
+                if st.load_generation == my_gen:
+                    st.player_message = message
+                    st.player_view = view
+                else:
+                    view.stop()
+                    await message.delete(delay=1)
             except discord.HTTPException:
+                view.stop()
                 logger.warning("Could not announce playback guild=%s", guild.id, exc_info=True)
 
     async def _recover_voice_connection(self, guild_id: int, *, reason: str):
@@ -744,10 +773,10 @@ class Music(commands.Cog):
         music_channel_name = os.getenv("MUSIC_TEXT_CHANNEL", "music-bot")
 
         if not isinstance(ctx.channel, discord.TextChannel) or ctx.channel.name != music_channel_name:
-            raise commands.CheckFailure(f"❌ Music commands can only be used in the #{music_channel_name} channel.")
+            raise MusicCheckFailure(f"❌ Music commands can only be used in the #{music_channel_name} channel.")
 
         if ctx.command.name not in {"queue", "nowplaying", "cache", "history"} and not in_playback_channel(ctx.author, ctx.voice_client):
-            raise commands.CheckFailure("❌ Join my voice channel to control playback." if ctx.voice_client else "❌ Join a voice channel first.")
+            raise MusicCheckFailure("❌ Join my voice channel to control playback." if ctx.voice_client else "❌ Join a voice channel first.")
         return True
 
     # ── internal playback ────────────────────────────────────────────────────
@@ -757,19 +786,19 @@ class Music(commands.Cog):
         self._remember_context(ctx)
         try:
             if not ctx.author.voice:
-                await ctx.send("\u274c Join a voice channel first.")
+                await ctx.send("\u274c Join a voice channel first.", delete_after=15)
                 return False
 
             connected = await self._connect_to_voice_channel(ctx.guild, ctx.author.voice.channel, allow_move=False)
             if not connected:
-                await ctx.send("\u274c Voice connection failed.")
+                await ctx.send("\u274c Voice connection failed.", delete_after=15)
             return connected
         except Exception as exc:
             logger.exception("Voice connection failed guild=%s", ctx.guild.id)
             if isinstance(exc, discord.Forbidden):
-                await ctx.send("🔒 Check my Connect and Speak permissions in that voice channel.")
+                await ctx.send("🔒 Check my Connect and Speak permissions in that voice channel.", delete_after=15)
             else:
-                await ctx.send("⚠️ I couldn't join voice. Please try again.")
+                await ctx.send("⚠️ I couldn't join voice. Please try again.", delete_after=15)
             return False
 
     async def _play_track_for_guild(
@@ -795,11 +824,11 @@ class Music(commands.Cog):
             voice_channel = guild.get_channel(st.last_voice_channel_id) if st.last_voice_channel_id else None
             if not isinstance(voice_channel, discord.VoiceChannel):
                 if text_channel:
-                    await text_channel.send("\u274c Join a voice channel first.")
+                    await text_channel.send("\u274c Join a voice channel first.", delete_after=15)
                 return
             if not await self._connect_to_voice_channel(guild, voice_channel):
                 if text_channel:
-                    await text_channel.send("\u274c Voice connection failed.")
+                    await text_channel.send("\u274c Voice connection failed.", delete_after=15)
                 return
 
         st.is_loading = True
@@ -852,7 +881,7 @@ class Music(commands.Cog):
                     logger.warning("Queued track load failed guild=%s: %s", guild.id, e)
                     message = _track_error_message(e)
                     if text_channel:
-                        await text_channel.send(message)
+                        await text_channel.send(message, delete_after=15)
                     self._advance(guild.id)
                     return
 
@@ -900,7 +929,7 @@ class Music(commands.Cog):
             logger.exception("Playback failed guild=%s", guild.id)
             message = "⚠️ I couldn't start playback. Please try again."
             if text_channel:
-                await text_channel.send(message)
+                await text_channel.send(message, delete_after=15)
             st.current_title = None
             if auto_advance_on_error:
                 self._advance(guild.id)
@@ -1040,7 +1069,7 @@ class Music(commands.Cog):
                 error,
             )
             if text_channel:
-                await text_channel.send("⚠️ Stream failed; retrying with downloaded audio.")
+                await text_channel.send("⚠️ Stream failed; retrying with downloaded audio.", delete_after=15)
             try:
                 if not query:
                     raise RuntimeError("The selected track has no video URL.")
@@ -1073,7 +1102,7 @@ class Music(commands.Cog):
                     return
                 logger.warning("Downloaded fallback failed guild=%s track=%s: %s", guild_id, track_label(st.current_info), exc)
                 if text_channel:
-                    await text_channel.send("⚠️ I couldn't resume that track.")
+                    await text_channel.send("⚠️ I couldn't resume that track.", delete_after=15)
 
         self._advance(guild_id)
 
@@ -1142,7 +1171,7 @@ class Music(commands.Cog):
     async def play(self, ctx, *, query: str):
         """Play a song or add it to the queue."""
         if ctx.voice_client is None and not ctx.author.voice:
-            await ctx.send("\u274c Join a voice channel first.")
+            await ctx.send("\u274c Join a voice channel first.", delete_after=15)
             return
 
         st = self.state(ctx.guild.id)
@@ -1163,7 +1192,7 @@ class Music(commands.Cog):
                             'title': track_query,
                             'original_url': track_query,
                         })
-                    await ctx.send(f"\U0001f4cb Added **{len(playlist_tracks[:50])}** tracks from Spotify.")
+                    await ctx.send(f"\U0001f4cb Added **{len(playlist_tracks[:50])}** tracks from Spotify.", delete_after=15)
                 else:
                     queued_info = await self._queue_entry(query)
                     st.queue.append(queued_info)
@@ -1182,7 +1211,7 @@ class Music(commands.Cog):
                     if queued_info.get('duration'):
                         m, s = divmod(int(queued_info['duration']), 60)
                         embed.add_field(name="Duration", value=f"{m:d}:{s:02d}", inline=True)
-                    await ctx.send(embed=embed)
+                    await ctx.send(embed=embed, delete_after=15)
 
                 # Re-check live state instead of trusting the snapshot from the
                 # top of this block: resolve_track_info() above can take ~15s, and
@@ -1277,7 +1306,7 @@ class Music(commands.Cog):
 
                 if queue_first_track:
                     if added_msg:
-                        await ctx.send(added_msg)
+                        await ctx.send(added_msg, delete_after=15)
                     else:
                         pos = len(st.queue)
                         embed = discord.Embed(
@@ -1291,7 +1320,7 @@ class Music(commands.Cog):
                         if info.get('duration'):
                             m, s = divmod(int(info['duration']), 60)
                             embed.add_field(name="Duration", value=f"{m:d}:{s:02d}", inline=True)
-                        await ctx.send(embed=embed)
+                        await ctx.send(embed=embed, delete_after=15)
                     
                     if not is_busy_now:
                         self._advance(ctx.guild.id)
@@ -1302,7 +1331,7 @@ class Music(commands.Cog):
                         ctx.guild, info, text_channel=ctx.channel, ensure_voice=False, progress=progress,
                     )
                     if added_msg:
-                        await ctx.send(added_msg)
+                        await ctx.send(added_msg, delete_after=15)
 
             except Exception as e:
                 if not voice_task.done():
@@ -1313,7 +1342,7 @@ class Music(commands.Cog):
                 if not isinstance(e, TrackUnavailable):
                     logger.exception("Error loading track guild=%s query=%r: %s", ctx.guild.id, query, e)
                 message = _track_error_message(e)
-                await progress.finish(content=message, allowed_mentions=discord.AllowedMentions.none())
+                await progress.finish(content=message, allowed_mentions=discord.AllowedMentions.none(), delete_after=15)
             finally:
                 if not progress.finished.is_set():
                     await progress.finish()
@@ -1322,7 +1351,7 @@ class Music(commands.Cog):
     async def playnext(self, ctx, *, query: str):
         """Add a song to the top of the queue so it plays next."""
         if ctx.voice_client is None and not ctx.author.voice:
-            await ctx.send("\u274c Join a voice channel first.")
+            await ctx.send("\u274c Join a voice channel first.", delete_after=15)
             return
 
         st = self.state(ctx.guild.id)
@@ -1340,7 +1369,7 @@ class Music(commands.Cog):
             if vc and (vc.is_playing() or vc.is_paused() or st.is_loading):
                 self._cancel_prefetch(st)
                 st.queue.appendleft(queued_info)
-                await ctx.send(f"\u23ed\ufe0f **Play Next**: Added to top of queue: **{queued_info.get('title', query)}**", allowed_mentions=discord.AllowedMentions.none())
+                await ctx.send(f"\u23ed\ufe0f **Play Next**: Added to top of queue: **{queued_info.get('title', query)}**", allowed_mentions=discord.AllowedMentions.none(), delete_after=15)
                 if _PREFETCH_ENABLED and not _FAST_START_STREAMING:
                     self._schedule_prefetch(ctx)
             else:
@@ -1349,7 +1378,7 @@ class Music(commands.Cog):
                 
         except Exception as e:
             logger.exception("Error in playnext guild=%s", ctx.guild.id)
-            await ctx.send(_track_error_message(e))
+            await ctx.send(_track_error_message(e), delete_after=15)
 
     async def _replay_current(self, guild, channel, *, previous: bool):
         st = self.state(guild.id)
@@ -1387,21 +1416,21 @@ class Music(commands.Cog):
         """Play the previous track, keeping the interrupted song next."""
         message = await self._replay_current(ctx.guild, ctx.channel, previous=True)
         if message:
-            await ctx.send(message)
+            await ctx.send(message, delete_after=15)
 
     @commands.command()
     async def restart(self, ctx):
         """Start the current song over without changing the queue."""
         message = await self._replay_current(ctx.guild, ctx.channel, previous=False)
         if message:
-            await ctx.send(message)
+            await ctx.send(message, delete_after=15)
 
     @commands.command(aliases=["recent"])
     async def history(self, ctx):
         """Show the last ten songs played on this server since startup."""
         recent = self.state(ctx.guild.id).recent
         if not recent:
-            return await ctx.send("No songs played since startup yet.")
+            return await ctx.send("No songs played since startup yet.", delete_after=15)
         lines = [f"`{i}.` {discord.utils.escape_markdown(track.get('title', 'Unknown')[:120])}"
                  for i, track in enumerate(recent, 1)]
         embed = discord.Embed(title="Recently played", description="\n".join(lines), color=discord.Color.blue())
@@ -1413,7 +1442,7 @@ class Music(commands.Cog):
         """Request a song by its number in !history."""
         recent = self.state(ctx.guild.id).recent
         if not 1 <= index <= len(recent):
-            return await ctx.send("Pick a song number from `!history`.")
+            return await ctx.send("Pick a song number from `!history`.", delete_after=15)
         await self.play(ctx, query=self._track_query(recent[index - 1]))
 
     def _replace_queue(self, guild_id, tracks):
@@ -1430,20 +1459,20 @@ class Music(commands.Cog):
         """Move a queued song to another position, e.g. !move 3 1."""
         tracks = list(self.state(ctx.guild.id).queue)
         if not (1 <= position <= len(tracks) and 1 <= destination <= len(tracks)):
-            return await ctx.send("Use two valid queue positions, e.g. `!move 3 1`. See `!q`.")
+            return await ctx.send("Use two valid queue positions, e.g. `!move 3 1`. See `!q`.", delete_after=15)
         tracks.insert(destination - 1, tracks.pop(position - 1))
         self._replace_queue(ctx.guild.id, tracks)
-        await ctx.send(f"Moved song #{position} to #{destination}.")
+        await ctx.send(f"Moved song #{position} to #{destination}.", delete_after=15)
 
     @commands.command()
     async def skip(self, ctx, count: int = 1):
         """Skip the current song or multiple songs."""
         st = self.state(ctx.guild.id)
         if not ctx.voice_client:
-            return await ctx.send("\u274c Not connected to voice.")
+            return await ctx.send("\u274c Not connected to voice.", delete_after=15)
 
         if count < 1:
-            return await ctx.send("\u274c Skip count must be at least 1.")
+            return await ctx.send("\u274c Skip count must be at least 1.", delete_after=15)
 
         if ctx.voice_client.is_playing() or ctx.voice_client.is_paused() or st.is_loading:
             # If skipping more than 1, remove the extras from the queue first
@@ -1459,14 +1488,14 @@ class Music(commands.Cog):
                     st.is_loading = False
                     st.load_generation += 1  # invalidate any in-flight !play load
                 
-                await ctx.send(f"\u23ed\ufe0f Skipped **{skipped_from_queue + 1}** tracks.")
+                await ctx.send(f"\u23ed\ufe0f Skipped **{skipped_from_queue + 1}** tracks.", delete_after=15)
             else:
                 # Single skip during a pending load must also invalidate it,
                 # otherwise the in-flight !play resolves and plays a stale track.
                 if st.is_loading:
                     st.is_loading = False
                     st.load_generation += 1
-                await ctx.send("\u23ed\ufe0f Skipped.")
+                await ctx.send("\u23ed\ufe0f Skipped.", delete_after=15)
 
             # Stop current playback (this triggers _advance via the 'after' callback)
             original_loop = st.loop_mode
@@ -1489,10 +1518,10 @@ class Music(commands.Cog):
                 if st.queue:
                     st.queue.popleft()
                     skipped += 1
-            await ctx.send(f"\u23ed\ufe0f Skipped **{skipped}** tracks from queue.")
+            await ctx.send(f"\u23ed\ufe0f Skipped **{skipped}** tracks from queue.", delete_after=15)
             self._advance(ctx.guild.id)
         else:
-            await ctx.send("\u274c Nothing is playing and the queue is empty.")
+            await ctx.send("\u274c Nothing is playing and the queue is empty.", delete_after=15)
 
     @commands.command()
     async def loop(self, ctx, mode: str = None):
@@ -1505,20 +1534,20 @@ class Music(commands.Cog):
         elif mode.lower() in valid_modes:
             st.loop_mode = mode.lower()
         else:
-            return await ctx.send(f"\u274c Invalid mode. Use: `!loop <off|song|queue>`")
+            return await ctx.send(f"\u274c Invalid mode. Use: `!loop <off|song|queue>`", delete_after=15)
         emoji = {"off": "\u27a1\ufe0f", "song": "\U0001f502", "queue": "\U0001f501"}
-        await ctx.send(f"{emoji[st.loop_mode]} Loop mode set to: **{st.loop_mode}**")
+        await ctx.send(f"{emoji[st.loop_mode]} Loop mode set to: **{st.loop_mode}**", delete_after=15)
 
     @commands.command()
     async def shuffle(self, ctx):
         """Shuffle the current queue."""
         st = self.state(ctx.guild.id)
         if len(st.queue) < 2:
-            return await ctx.send("\u274c Not enough songs in queue to shuffle.")
+            return await ctx.send("\u274c Not enough songs in queue to shuffle.", delete_after=15)
         temp_list = list(st.queue)
         random.shuffle(temp_list)
         self._replace_queue(ctx.guild.id, temp_list)
-        await ctx.send("\U0001f500 Queue shuffled.")
+        await ctx.send("\U0001f500 Queue shuffled.", delete_after=15)
 
     @commands.command(aliases=['cl'])
     async def clear(self, ctx):
@@ -1526,37 +1555,37 @@ class Music(commands.Cog):
         st = self.state(ctx.guild.id)
         st.queue.clear()
         self._cancel_prefetch(st)
-        await ctx.send("\U0001f5d1\ufe0f Queue cleared.")
+        await ctx.send("\U0001f5d1\ufe0f Queue cleared.", delete_after=15)
 
     @commands.command(aliases=['rm'])
     async def remove(self, ctx, index: int):
         """Remove a song from the queue by its index."""
         st = self.state(ctx.guild.id)
         if index < 1 or index > len(st.queue):
-            return await ctx.send(f"\u274c Invalid index. Use `!q` to see song numbers.")
+            return await ctx.send(f"\u274c Invalid index. Use `!q` to see song numbers.", delete_after=15)
         temp_list = list(st.queue)
         removed = temp_list.pop(index - 1)
         self._replace_queue(ctx.guild.id, temp_list)
         title = discord.utils.escape_markdown(removed.get("title", "Unknown")[:160])
-        await ctx.send(f"Removed: **{title}**", allowed_mentions=discord.AllowedMentions.none())
+        await ctx.send(f"Removed: **{title}**", allowed_mentions=discord.AllowedMentions.none(), delete_after=15)
 
     @commands.command()
     async def pause(self, ctx):
         """Pause playback."""
         if ctx.voice_client and ctx.voice_client.is_playing():
             ctx.voice_client.pause()
-            await ctx.send("\u23f8\ufe0f Paused.")
+            await ctx.send("\u23f8\ufe0f Paused.", delete_after=15)
         else:
-            await ctx.send("\u274c Nothing is playing.")
+            await ctx.send("\u274c Nothing is playing.", delete_after=15)
 
     @commands.command()
     async def resume(self, ctx):
         """Resume paused playback."""
         if ctx.voice_client and ctx.voice_client.is_paused():
             ctx.voice_client.resume()
-            await ctx.send("\u25b6\ufe0f Resumed.")
+            await ctx.send("\u25b6\ufe0f Resumed.", delete_after=15)
         else:
-            await ctx.send("\u274c Not paused.")
+            await ctx.send("\u274c Not paused.", delete_after=15)
 
     @commands.command()
     async def stop(self, ctx):
@@ -1567,7 +1596,7 @@ class Music(commands.Cog):
         if ctx.voice_client:
             await ctx.voice_client.disconnect()
         gc.collect()
-        await ctx.send("\u23f9\ufe0f Stopped and left the channel.")
+        await ctx.send("\u23f9\ufe0f Stopped and left the channel.", delete_after=15)
 
     @commands.command(aliases=['q'])
     async def queue(self, ctx):
@@ -1608,14 +1637,14 @@ class Music(commands.Cog):
     async def volume(self, ctx, level: int):
         """Set volume from 1 to 100."""
         if not 1 <= level <= 100:
-            return await ctx.send("\u274c Volume must be between 1 and 100.")
+            return await ctx.send("\u274c Volume must be between 1 and 100.", delete_after=15)
         st = self.state(ctx.guild.id)
         st.volume = level / 100
         
         if ctx.voice_client and ctx.voice_client.is_playing():
-             await ctx.send(f"\u2705 Volume set to **{level}%** (will apply to the next song).")
+             await ctx.send(f"\u2705 Volume set to **{level}%** (will apply to the next song).", delete_after=15)
         else:
-             await ctx.send(f"\u2705 Volume set to **{level}%**")
+             await ctx.send(f"\u2705 Volume set to **{level}%**", delete_after=15)
 
     @commands.command()
     @commands.cooldown(1, 5, commands.BucketType.guild)
@@ -1625,7 +1654,7 @@ class Music(commands.Cog):
             stats = await asyncio.to_thread(cache_stats)
         except Exception:
             logger.exception("Could not read music cache statistics")
-            await ctx.send("⚠️ Cache statistics are unavailable. Please try again later.")
+            await ctx.send("⚠️ Cache statistics are unavailable. Please try again later.", delete_after=15)
             return
 
         hits, misses = stats["hits"], stats["misses"]
@@ -1647,10 +1676,10 @@ class Music(commands.Cog):
         """Show the currently playing song."""
         st = self.state(ctx.guild.id)
         if st.is_loading:
-            return await ctx.send("\u23f3 Loading next song...")
+            return await ctx.send("\u23f3 Loading next song...", delete_after=15)
         
         if not st.current_title:
-            return await ctx.send("\u274c Nothing is playing.")
+            return await ctx.send("\u274c Nothing is playing.", delete_after=15)
 
         info = st.current_info or {}
         embed = discord.Embed(

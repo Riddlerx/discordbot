@@ -221,7 +221,8 @@ async def on_command_error(ctx, error):
         return
 
     if isinstance(original, commands.CheckFailure):
-        await ctx.send(str(original) or "⛔ You cannot use that command here.")
+        message = getattr(original, "public_message", None) or "⛔ You cannot use that command here."
+        await ctx.send(message, delete_after=15, allowed_mentions=discord.AllowedMentions.none())
         return
 
     logger.exception(
