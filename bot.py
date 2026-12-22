@@ -1,4 +1,4 @@
-import inspect
+import shutil
 import os
 import random
 import discord
@@ -7,6 +7,8 @@ from dotenv import load_dotenv
 import asyncio
 import time
 import logging
+
+from bot_access import owner_only, send_private
 
 # Load environment variables
 load_dotenv(override=True)
@@ -52,64 +54,127 @@ bot = commands.Bot(
     help_command=None
 )
 
+CATEGORIES = {
+    "music": ("🎵", "Music"),
+    "ai": ("🤖", "AI"),
+    "wow": ("⚔️", "WoW"),
+    "general": ("🎲", "General"),
+    "admin": ("🛡️", "Admin"),
+}
+
+
+def help_pages(ctx):
+    """Group registered commands without running channel/voice checks in DMs."""
+    pages = {}
+    for cmd in sorted(ctx.bot.walk_commands(), key=lambda c: c.qualified_name):
+        chain = [cmd, *cmd.parents]
+        if any(c.hidden or not c.enabled for c in chain):
+            continue
+        restricted = any(owner_only in c.checks for c in chain)
+        if restricted and not owner_only(ctx):
+            continue
+        key = "admin" if restricted else {"Music": "music", "AIChat": "ai", "WoW": "wow"}.get(cmd.cog_name, "general")
+        usage = f"!{cmd.qualified_name} {cmd.signature}".strip()
+        aliases = ", ".join(f"`!{alias}`" for alias in cmd.aliases)
+        line = f"`{usage}`" + (f" ({aliases})" if aliases else "")
+        if cmd.short_doc:
+            line += f" — {cmd.short_doc}"
+        pages.setdefault(key, []).append(line)
+    return pages
+
+
+class HelpMenu(discord.ui.View):
+    def __init__(self, ctx):
+        super().__init__(timeout=300)
+        self.requester = ctx.author.id
+        self.pages = help_pages(ctx)
+        for key, (emoji, label) in CATEGORIES.items():
+            if key in self.pages:
+                button = discord.ui.Button(label=label, emoji=emoji, custom_id=f"help:{key}")
+                button.callback = self.select_category
+                self.add_item(button)
+
+    def page(self, category):
+        if category in self.pages:
+            emoji, label = CATEGORIES[category]
+            title = f"{emoji} {label} commands"
+            lines = self.pages[category]
+        else:
+            title = "WHO • Command center"
+            lines = ["Choose a category below or use a shortcut.\n"]
+            for key, (emoji, label) in CATEGORIES.items():
+                if key in self.pages:
+                    lines.append(f"{emoji} **{label}** · `!help {key}` · {len(self.pages[key])} commands")
+        embed = discord.Embed(title=title, description="\n".join(lines), color=discord.Color.blurple())
+        embed.set_footer(text="Buttons work for 5 minutes • <required> [optional]")
+        return embed
+
+    async def interaction_check(self, interaction):
+        if interaction.user.id == self.requester:
+            return True
+        await interaction.response.send_message("Use `!help` to open your own menu.", ephemeral=True)
+        return False
+
+    async def select_category(self, interaction):
+        key = interaction.data["custom_id"].split(":", 1)[1]
+        await interaction.response.edit_message(embed=self.page(key), view=self)
+
+
 @bot.command(name="help")
-async def help_command(ctx):
-    """Display the list of available commands."""
-    COG_LABELS = {
-        "Music": "🎵 **Music**",
-        "AIChat": "🤖 **AI**",
-        "WoW": "💰 **Economy & WoW**",
-        None: "🧹 **General**",
-    }
+@commands.cooldown(2, 5, commands.BucketType.user)
+async def help_command(ctx, category: str = ""):
+    """Open the command menu, or choose a category like !help music."""
+    menu = HelpMenu(ctx)
+    await send_private(ctx, embed=menu.page(category.casefold()), view=menu)
 
-    groups = {}
-    for cmd in sorted(bot.walk_commands(), key=lambda c: c.qualified_name):
-        if cmd.hidden:
-            continue
-        # Evaluate command-level checks only (skips cog checks like the music
-        # channel restriction). Admin-only commands are hidden for non-admins.
-        allowed = True
-        for check in cmd.checks:
-            try:
-                result = check(ctx)
-                if inspect.isawaitable(result):
-                    result = await result
-            except Exception:
-                continue
-            if not result:
-                allowed = False
-                break
-        if not allowed:
-            continue
-        sig = f" {cmd.signature}" if cmd.signature else ""
-        short = (cmd.help or "").strip().splitlines()[0] if cmd.help else ""
-        line = f"`!{cmd.qualified_name}{sig}`"
-        if short:
-            line += f" - {short}"
-        groups.setdefault(cmd.cog_name, []).append(line)
 
-    order = ["Music", "AIChat", "WoW", None]
-    parts = ["**Commands List**", ""]
-    for cog in order:
-        cmds = groups.pop(cog, None)
-        if not cmds:
-            continue
-        parts.append(COG_LABELS.get(cog, f"**{cog}**"))
-        parts.extend(cmds)
-        parts.append("")
-    for cog, cmds in groups.items():
-        parts.append(f"**{cog or 'Other'}**")
-        parts.extend(cmds)
-        parts.append("")
+@bot.command()
+@commands.check(owner_only)
+async def admin(ctx):
+    """List owner-only management commands."""
+    menu = HelpMenu(ctx)
+    await send_private(ctx, embed=menu.page("admin"), view=menu)
 
-    chunk = ""
-    for line in parts:
-        if len(chunk) + len(line) + 1 > 1900:
-            await ctx.send(chunk)
-            chunk = ""
-        chunk += line + "\n"
-    if chunk.strip():
-        await ctx.send(chunk)
+
+def _system_stats():
+    """Read Linux VM metrics off the event loop, without external packages."""
+    def cpu_sample():
+        with open("/proc/stat") as stats:
+            ticks = [int(n) for n in stats.readline().split()[1:9]]
+        return sum(ticks), ticks[3] + ticks[4]
+
+    fields = {}
+    try:
+        total, idle = cpu_sample()
+        time.sleep(0.25)
+        end, idle_end = cpu_sample()
+        if end > total:
+            fields["CPU"] = f"{1 - (idle_end - idle) / (end - total):.1%}"
+        with open("/proc/meminfo") as stats:
+            memory = {line.split(':')[0]: int(line.split()[1]) for line in stats}
+        for label, capacity, free in (("RAM", "MemTotal", "MemAvailable"), ("Swap", "SwapTotal", "SwapFree")):
+            fields[label] = f"{(memory[capacity] - memory[free]) / 1024:.0f} / {memory[capacity] / 1024:.0f} MiB"
+    except (OSError, KeyError, ValueError, IndexError):
+        logger.debug("Linux resource counters unavailable", exc_info=True)
+    disk = shutil.disk_usage(os.path.expanduser("~"))
+    fields["Disk free"] = f"{disk.free / 1024**3:.1f} / {disk.total / 1024**3:.1f} GiB"
+    return fields
+
+
+@bot.command()
+@commands.check(owner_only)
+@commands.cooldown(1, 5, commands.BucketType.user)
+async def status(ctx):
+    """Check bot uptime, Discord latency and host resource usage."""
+    minutes = int(time.perf_counter() - STARTUP_MONOTONIC) // 60
+    embed = discord.Embed(title="WHO • System status", color=discord.Color.blurple())
+    embed.add_field(name="Bot uptime", value=f"{minutes // 1440}d {minutes // 60 % 24}h {minutes % 60}m")
+    embed.add_field(name="Discord latency", value=f"{ctx.bot.latency * 1000:.0f} ms")
+    for label, value in (await asyncio.to_thread(_system_stats)).items():
+        embed.add_field(name=label, value=value)
+    embed.add_field(name="Loaded modules", value=", ".join(ctx.bot.cogs) or "None", inline=False)
+    await send_private(ctx, embed=embed)
+
 
 def ensure_voice_dependencies() -> None:
     """Check for Opus and Davey libraries required for Discord voice."""

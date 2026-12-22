@@ -10,6 +10,7 @@ from collections import deque
 import discord
 from discord.ext import commands
 
+from bot_access import owner_only, send_private
 from music_backend import (
     TrackUnavailable,
     DEFAULT_USER_AGENT,
@@ -765,7 +766,10 @@ class Music(commands.Cog):
                 st.empty_disconnect_task = None
 
     async def cog_check(self, ctx: commands.Context) -> bool:
-        """Restrict music commands to one text channel per guild."""
+        """Restrict playback commands to one text channel per guild."""
+        if ctx.command.name == "cache":
+            # Owner check is on the command; diagnostics also work by DM.
+            return True
         if ctx.guild is None:
             raise commands.NoPrivateMessage()
 
@@ -775,7 +779,7 @@ class Music(commands.Cog):
         if not isinstance(ctx.channel, discord.TextChannel) or ctx.channel.name != music_channel_name:
             raise MusicCheckFailure(f"❌ Music commands can only be used in the #{music_channel_name} channel.")
 
-        if ctx.command.name not in {"queue", "nowplaying", "cache", "history"} and not in_playback_channel(ctx.author, ctx.voice_client):
+        if ctx.command.name not in {"queue", "nowplaying", "history"} and not in_playback_channel(ctx.author, ctx.voice_client):
             raise MusicCheckFailure("❌ Join my voice channel to control playback." if ctx.voice_client else "❌ Join a voice channel first.")
         return True
 
@@ -1647,7 +1651,8 @@ class Music(commands.Cog):
              await ctx.send(f"\u2705 Volume set to **{level}%**", delete_after=15)
 
     @commands.command()
-    @commands.cooldown(1, 5, commands.BucketType.guild)
+    @commands.check(owner_only)
+    @commands.cooldown(1, 5, commands.BucketType.user)
     async def cache(self, ctx):
         """Show shared music storage and cache lookup statistics."""
         try:
@@ -1669,7 +1674,7 @@ class Music(commands.Cog):
         embed.add_field(name="Lookups", value=f"{hits:,} hits · {misses:,} misses")
         embed.add_field(name="Files evicted", value=f"{stats['evictions']:,}")
         embed.set_footer(text="Bot-wide totals since tracking began • Includes prefetch lookups")
-        await ctx.send(embed=embed)
+        await send_private(ctx, embed=embed)
 
     @commands.command(aliases=['np'])
     async def nowplaying(self, ctx):

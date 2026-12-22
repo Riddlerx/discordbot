@@ -14,6 +14,8 @@ from datetime import datetime, timezone
 from discord.ext import commands
 from typing import Optional, Dict, List
 
+from bot_access import owner_only
+
 logger = logging.getLogger("discordbot.wow")
 
 REALMS = {
@@ -1263,7 +1265,7 @@ class WoW(commands.Cog):
             await ctx.send("Use `!booster stats` to see weekly boosting runs")
 
     @booster.command(name="register")
-    @commands.check(lambda ctx: ctx.author.id == 692434522532479127)
+    @commands.check(owner_only)
     async def booster_register(self, ctx, *args):
         """Register one or multiple characters. Usage: !booster register [friend_name] <char1-realm>, <char2-realm>..."""
         if not args:
@@ -1312,7 +1314,7 @@ class WoW(commands.Cog):
             await ctx.send("📋 **Registration Results:**\n" + "\n".join(results))
 
     @booster.command(name="unlink")
-    @commands.check(lambda ctx: ctx.author.id == 692434522532479127)
+    @commands.check(owner_only)
     async def booster_unlink(self, ctx, *, query: str):
         """Remove the friend link from a character or unlinks all characters from a friend name (Admin only)."""
         name, realm = self._parse_char_query(query)
@@ -1344,7 +1346,7 @@ class WoW(commands.Cog):
         await ctx.send(f"❌ Could not find character or friend named **{query}**.")
 
     @booster.command(name="unregister")
-    @commands.check(lambda ctx: ctx.author.id == 692434522532479127)
+    @commands.check(owner_only)
     async def booster_unregister(self, ctx, *, char_query: str):
         """Stop tracking a character (Admin only)."""
         name, realm = self._parse_char_query(char_query)
@@ -1365,7 +1367,7 @@ class WoW(commands.Cog):
             await ctx.send(f"❌ **{name}-{realm}** was not being tracked.")
 
     @booster.command(name="list")
-    @commands.check(lambda ctx: ctx.author.id == 692434522532479127)
+    @commands.check(owner_only)
     async def booster_list(self, ctx):
         """List all registered characters (Admin only)."""
         if not self.booster_config:
@@ -1384,7 +1386,7 @@ class WoW(commands.Cog):
         await ctx.send("📋 **Registered Boosters:**\n" + "\n".join(lines))
 
     @booster.command(name="report")
-    @commands.check(lambda ctx: ctx.author.id == 692434522532479127)
+    @commands.check(owner_only)
     async def booster_report(self, ctx):
         """Manually trigger the weekly booster report (Admin only)."""
         try:
@@ -1398,7 +1400,7 @@ class WoW(commands.Cog):
         await ctx.send("✅ Weekly booster report sent.")
 
     @booster.command(name="clear_cache")
-    @commands.check(lambda ctx: ctx.author.id == 692434522532479127)
+    @commands.check(owner_only)
     async def booster_clear_cache(self, ctx):
         """Clear the run details cache to force re-evaluation of runs."""
         self._run_details_cache = {}
@@ -1421,7 +1423,7 @@ class WoW(commands.Cog):
         return f"• **{tracker['name']}-{tracker['realm']}**: {status}"
 
     @booster.command(name="deep_scan")
-    @commands.check(lambda ctx: ctx.author.id == 692434522532479127)
+    @commands.check(owner_only)
     async def booster_deep_scan(self, ctx, *, char_query: str):
         """Manually re-evaluate the last 10 runs for a character and add any missed boosts (Admin only)."""
         self._run_details_cache = {}
@@ -1442,7 +1444,7 @@ class WoW(commands.Cog):
             await ctx.send(message)
 
     @booster.command(name="deep_scan_all")
-    @commands.check(lambda ctx: ctx.author.id == 692434522532479127)
+    @commands.check(owner_only)
     async def booster_deep_scan_all(self, ctx):
         """Manually re-evaluate the last 10 runs for ALL registered characters (Admin only)."""
         if not self.booster_config:
@@ -1474,7 +1476,7 @@ class WoW(commands.Cog):
             await ctx.send(embed=embed)
 
     @booster.command(name="link_chars")
-    @commands.check(lambda ctx: ctx.author.id == 692434522532479127)
+    @commands.check(owner_only)
     async def booster_link_chars(self, ctx, friend_name: str, *, char_list: str):
         """Link multiple characters to a single friend name (Admin only)."""
         queries = [q.strip() for q in char_list.split(',')]
@@ -1502,7 +1504,7 @@ class WoW(commands.Cog):
             await ctx.send("❌ No characters were linked.")
 
     @booster.command(name="adjust")
-    @commands.check(lambda ctx: ctx.author.id == 692434522532479127)
+    @commands.check(owner_only)
     async def booster_adjust(self, ctx, *, args: str):
         """Add or subtract from a character's weekly count (Admin only)."""
         parts = args.rsplit(None, 1)
@@ -1536,7 +1538,7 @@ class WoW(commands.Cog):
             await ctx.send(f"❌ **{char_query}** is not being tracked. Check the name and realm.")
 
     @booster.command(name="reset")
-    @commands.check(lambda ctx: ctx.author.id == 692434522532479127)
+    @commands.check(owner_only)
     async def booster_reset(self, ctx):
         """Reset all weekly tracking data so deep_scan_all re-evaluates with current thresholds (Admin only)."""
         async with self.booster_lock:
