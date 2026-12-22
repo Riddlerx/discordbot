@@ -119,6 +119,7 @@ class GuildState:
         self.current_info: dict | None = None
         self.advance_lock = asyncio.Lock()
         self.prefetch_task: asyncio.Task | None = None
+        self.prefetch_track: dict | None = None
         self.last_voice_channel_id: int | None = None
         self.last_text_channel_id: int | None = None
         self.playback_started_at: float | None = None
@@ -217,6 +218,7 @@ class Music(commands.Cog):
         if st.prefetch_task and not st.prefetch_task.done():
             st.prefetch_task.cancel()
         st.prefetch_task = None
+        st.prefetch_track = None
 
     def _reset_playback_state(self, st: GuildState, *, clear_queue: bool = False):
         if clear_queue:
@@ -863,6 +865,7 @@ class Music(commands.Cog):
             if not st.queue:
                 return
             next_track = st.queue[0]
+            st.prefetch_track = next_track
             try:
                 query = self._track_query(next_track)
                 if query:
@@ -879,6 +882,7 @@ class Music(commands.Cog):
         finally:
             if st.prefetch_task is current_task:
                 st.prefetch_task = None
+                st.prefetch_track = None
 
     def _make_after_callback(self, guild_id: int, my_gen: int):
         def _after(error):
@@ -1000,7 +1004,14 @@ class Music(commands.Cog):
                     self._reset_playback_state(st)
 
         if next_info:
-            self._cancel_prefetch(st)
+            # search_and_download shares in-flight work by query. Cancelling
+            # its owner here would also cancel playback waiting on that result.
+            if st.prefetch_track is next_info:
+                # Hand off ownership: subsequent queue edits must not cancel it.
+                st.prefetch_task = None
+                st.prefetch_track = None
+            else:
+                self._cancel_prefetch(st)
             guild = self.bot.get_guild(guild_id)
             if guild is not None:
                 await self._play_track_for_guild(
@@ -1010,6 +1021,19 @@ class Music(commands.Cog):
                 )
 
     # ── commands ─────────────────────────────────────────────────────────────
+
+    @staticmethod
+    async def _queue_entry(query: str) -> dict:
+        # Prefetch resolves the title and downloads in a single pass. Keep the
+        # original query so an early skip can join that same in-flight request.
+        if not _PREFETCH_ENABLED or _FAST_START_STREAMING:
+            try:
+                info = await asyncio.wait_for(resolve_track_info(query), timeout=20)
+                info["original_url"] = query
+                return info
+            except Exception as exc:
+                logger.warning("Queue metadata resolve failed: %s", exc)
+        return {"title": query, "original_url": query}
 
     @commands.command()
     async def join(self, ctx):
@@ -1043,25 +1067,15 @@ class Music(commands.Cog):
                         })
                     await ctx.send(f"\U0001f4cb Added **{len(playlist_tracks[:50])}** tracks from Spotify.")
                 else:
-                    try:
-                        # 20s, not 8: a real resolve takes ~11s here, so the old
-                        # timeout fired, queued a bare title, and then forced a
-                        # second full yt-dlp search when the track played.
-                        queued_info = await asyncio.wait_for(resolve_track_info(query), timeout=20)
-                        queued_info['original_url'] = query
-                    except Exception as exc:
-                        logger.warning("Queue metadata resolve failed guild=%s query=%r: %s", ctx.guild.id, query, exc)
-                        queued_info = {
-                            'title': query,
-                            'original_url': query,
-                        }
-
+                    queued_info = await self._queue_entry(query)
                     st.queue.append(queued_info)
                     
                     pos = len(st.queue)
+                    title = queued_info.get("title", query)
+                    url = queued_info.get("webpage_url")
                     embed = discord.Embed(
                         title="\U0001f4cb Added to Queue",
-                        description=f"**[{queued_info.get('title', query)}]({queued_info.get('webpage_url', '')})**",
+                        description=f"**[{title}]({url})**" if url else discord.utils.escape_markdown(title),
                         color=discord.Color.blue()
                     )
                     if queued_info.get('thumbnail'):
@@ -1221,22 +1235,14 @@ class Music(commands.Cog):
                 if isinstance(playlist_tracks, list) and playlist_tracks:
                     query = playlist_tracks[0]
 
-            try:
-                # See note in play(): 8s was too short and caused a duplicate search.
-                queued_info = await asyncio.wait_for(resolve_track_info(query), timeout=20)
-                queued_info['original_url'] = query
-            except Exception:
-                queued_info = {
-                    'title': query,
-                    'original_url': query,
-                }
-
+            queued_info = await self._queue_entry(query)
             await searching_msg.delete()
             
             vc = ctx.voice_client
             if vc and (vc.is_playing() or vc.is_paused() or st.is_loading):
+                self._cancel_prefetch(st)
                 st.queue.appendleft(queued_info)
-                await ctx.send(f"\u23ed\ufe0f **Play Next**: Added to top of queue: **{queued_info.get('title', query)}**")
+                await ctx.send(f"\u23ed\ufe0f **Play Next**: Added to top of queue: **{queued_info.get('title', query)}**", allowed_mentions=discord.AllowedMentions.none())
                 if _PREFETCH_ENABLED and not _FAST_START_STREAMING:
                     self._schedule_prefetch(ctx)
             else:
