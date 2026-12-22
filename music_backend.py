@@ -1,15 +1,18 @@
 import asyncio
 import html as html_lib
 import glob
+import hashlib
+import json
 import logging
 import os
 import re
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
@@ -18,13 +21,16 @@ import yt_dlp
 from yt_dlp.extractor.youtube import YoutubeIE
 from yt_dlp.postprocessor.common import PostProcessor
 
-TEMP_DIR = os.path.join(tempfile.gettempdir(), "discord_music")
+_CACHE_ROOT = os.path.join(os.path.expanduser("~"), ".cache", "discordbot", "music")
+os.makedirs(_CACHE_ROOT, mode=0o700, exist_ok=True)
+_CACHE_DB = os.path.join(_CACHE_ROOT, "tracks.sqlite3")
+TEMP_DIR = os.path.join(_CACHE_ROOT, "audio")
 DEFAULT_COOKIE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cookies.txt")
 DEFAULT_USER_AGENT = os.getenv(
     "USER_AGENT",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/143.0.0.0",
 )
-os.makedirs(TEMP_DIR, exist_ok=True)
+os.makedirs(TEMP_DIR, mode=0o700, exist_ok=True)
 logger = logging.getLogger("discordbot.music")
 _AUDIO_EXTENSIONS = ("opus", "m4a", "webm", "mp4", "mp3", "ogg", "wav", "aac", "flac", "mkv", "mka", "3gp")
 _AUDIO_CACHE_BYTES = max(1, int(os.getenv("MUSIC_CACHE_MAX_MB", "256"))) * 1024 * 1024
@@ -95,7 +101,7 @@ _info_cache: dict[str, tuple[float, dict]] = {}
 _info_cache_lock = asyncio.Lock()
 _inflight_queries: dict[str, asyncio.Future] = {}
 _inflight_queries_lock = asyncio.Lock()
-_INFO_CACHE_TTL = 86400
+_INFO_CACHE_TTL = max(1, int(os.getenv("MUSIC_CACHE_MAX_DAYS", "7"))) * 86400
 _INFO_CACHE_MAX_KEYS = 512
 _CACHE_INFO_FIELDS = ("id", "title", "duration", "thumbnail", "uploader", "webpage_url", "extractor_key", "ie_key", "ext")
 
@@ -255,6 +261,44 @@ def build_ydl_options(base_options: dict) -> dict:
     return options
 
 
+def _disk_cache(keys, info=None):
+    """Index local YouTube audio, never session data or expiring stream URLs."""
+    hashes = [hashlib.sha256(key.encode()).digest() for key in keys if key]
+    if not hashes:
+        return None
+    try:
+        with closing(sqlite3.connect(_CACHE_DB, timeout=1)) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS tracks (key BLOB PRIMARY KEY, video TEXT, metadata TEXT, used REAL)")
+            now = time.time()
+            if info is not None:
+                video = info.get("id", "")
+                if not re.fullmatch(r"[a-zA-Z0-9_-]{11}", video) or not YoutubeIE.suitable(info.get("webpage_url") or ""):
+                    return None
+                metadata = {k: info[k] for k in _CACHE_INFO_FIELDS if k in info}
+                metadata["webpage_url"] = f"https://www.youtube.com/watch?v={video}"
+                payload = json.dumps(metadata)
+                db.executemany("INSERT OR REPLACE INTO tracks VALUES (?, ?, ?, ?)",
+                               [(key, video, payload, now) for key in hashes])
+                db.execute("DELETE FROM tracks WHERE used < ?", (now - _INFO_CACHE_TTL,))
+                db.execute("DELETE FROM tracks WHERE rowid IN (SELECT rowid FROM tracks ORDER BY used DESC LIMIT -1 OFFSET ?)",
+                           (_INFO_CACHE_MAX_KEYS,))
+                return None
+            for key in hashes:
+                row = db.execute("SELECT video, metadata FROM tracks WHERE key = ? AND used >= ?",
+                                 (key, now - _INFO_CACHE_TTL)).fetchone()
+                if row:
+                    video, payload = row
+                    cached = json.loads(payload)
+                    if not get_audio_path(video, cached.get("ext")):
+                        db.execute("DELETE FROM tracks WHERE video = ?", (video,))
+                        continue
+                    db.execute("UPDATE tracks SET used = ? WHERE video = ?", (now, video))
+                    return cached
+    except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+        logger.warning("Skipping persistent music cache: %s", exc)
+    return None
+
+
 async def read_cached_info(keys: list[str | None]) -> dict | None:
     now = time.monotonic()
     async with _info_cache_lock:
@@ -264,7 +308,7 @@ async def read_cached_info(keys: list[str | None]) -> dict | None:
                 _info_cache.pop(key)
                 _info_cache[key] = (now, cached[1])
                 return clone_info(cached[1])
-    return None
+    return await asyncio.to_thread(_disk_cache, keys)
 
 
 async def store_cached_info(info: dict, *keys: str | None):
@@ -288,6 +332,7 @@ async def store_cached_info(info: dict, *keys: str | None):
                 _info_cache[key] = (now, cached_info)
         while len(_info_cache) > _INFO_CACHE_MAX_KEYS:
             _info_cache.pop(next(iter(_info_cache)))
+    await asyncio.to_thread(_disk_cache, cache_keys, cached_info)
 
 
 def get_audio_path(video_id: str, extension: str | None = None) -> str | None:
@@ -314,7 +359,7 @@ def cleanup_all():
             pass
 
 
-def cleanup_stale_audio_files(max_age_seconds: int = 86400):
+def cleanup_stale_audio_files(max_age_seconds: int = _INFO_CACHE_TTL):
     """Keep recently used files and evict oldest completed downloads first."""
     now = time.time()
     with _AUDIO_CACHE_LOCK, os.scandir(TEMP_DIR) as entries:
@@ -384,6 +429,7 @@ def first_playable_video(entries) -> dict | None:
 async def search_and_download(
     query: str, *, refresh: bool = False, download: bool = True,
     on_track_found: Callable[[dict], None] | None = None,
+    on_candidate: Callable[[str], None] | None = None,
 ) -> tuple[dict, str]:
     original_query = query
     if not refresh:
@@ -522,6 +568,8 @@ async def search_and_download(
                 url = resolved_track_url(entry) or entry.get("url")
                 if not url or not is_url_query(url):
                     continue
+                if on_candidate:
+                    loop.call_soon_threadsafe(on_candidate, entry.get("title") or query)
                 try:
                     return extract_track(url)
                 except (yt_dlp.utils.DownloadError, TrackUnavailable) as exc:

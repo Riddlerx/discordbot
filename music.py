@@ -107,6 +107,58 @@ class MusicControlView(discord.ui.View):
 
 # ── Per-guild state ────────────────────────────────────────────────────────────
 
+class PlayProgress:
+    """Update one message without blocking extraction or delaying cached playback."""
+
+    def __init__(self, channel, query: str):
+        self.channel = channel
+        self.message = None
+        self.finished = asyncio.Event()
+        self.title = None
+        self.task = asyncio.create_task(self._show(query))
+
+    def candidate(self, title: str):
+        self.title = title
+
+    async def _show(self, query: str):
+        previous = None
+        try:
+            while not self.finished.is_set():
+                try:
+                    await asyncio.wait_for(self.finished.wait(), timeout=0.8)
+                    return
+                except asyncio.TimeoutError:
+                    pass
+                label = "🎧 Preparing audio" if self.title or query.startswith(("http://", "https://")) else "🔎 Searching"
+                display = self.title or ("your link" if query.startswith(("http://", "https://")) else query)
+                title = discord.utils.escape_markdown(display[:160])
+                text = f"{label} — **{title}**"
+                if text == previous:
+                    continue
+                if self.message is None:
+                    self.message = await self.channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+                else:
+                    await self.message.edit(content=text, allowed_mentions=discord.AllowedMentions.none())
+                previous = text
+        except discord.HTTPException:
+            logger.debug("Could not display music progress", exc_info=True)
+
+    async def finish(self, **kwargs):
+        self.finished.set()
+        await self.task
+        if self.message is not None:
+            try:
+                if kwargs:
+                    await self.message.edit(**kwargs)
+                else:
+                    await self.message.delete()
+                return
+            except discord.HTTPException:
+                logger.debug("Music progress message unavailable", exc_info=True)
+        if kwargs:
+            await self.channel.send(**kwargs)
+
+
 class GuildState:
     def __init__(self):
         self.queue: deque[dict] = deque()
@@ -405,6 +457,7 @@ class Music(commands.Cog):
         *,
         audio_path: str,
         announce_channel=None,
+        progress: PlayProgress | None = None,
         announce_text: str | None = None,
         announce_embed: discord.Embed | None = None,
         seek_seconds: int = 0,
@@ -453,7 +506,8 @@ class Music(commands.Cog):
         if announce_channel and (announce_embed or announce_text):
             view = MusicControlView(self.bot, guild.id)
             try:
-                await announce_channel.send(content=announce_text, embed=announce_embed, view=view)
+                send = progress.finish if progress else announce_channel.send
+                await send(content=announce_text, embed=announce_embed, view=view)
             except discord.HTTPException:
                 logger.warning("Could not announce playback guild=%s", guild.id, exc_info=True)
 
@@ -675,15 +729,6 @@ class Music(commands.Cog):
             logger.exception("Voice connection failed guild=%s: %s", ctx.guild.id, exc)
             return False
 
-    async def _play_track(self, ctx: commands.Context, info: dict, *, ensure_voice: bool = True):
-        self._remember_context(ctx)
-        await self._play_track_for_guild(
-            ctx.guild,
-            info,
-            text_channel=ctx.channel,
-            ensure_voice=ensure_voice,
-        )
-
     async def _play_track_for_guild(
         self,
         guild: discord.Guild,
@@ -692,6 +737,7 @@ class Music(commands.Cog):
         text_channel=None,
         ensure_voice: bool = True,
         status_message: str | None = None,
+        progress: PlayProgress | None = None,
         auto_advance_on_error: bool = True,
     ):
         """Start playing a track. Uses cached file or fast stream URL.
@@ -784,12 +830,19 @@ class Music(commands.Cog):
                 if info.get('thumbnail'):
                     embed.set_thumbnail(url=info['thumbnail'])
 
+                duration = info.get("duration")
+                if duration:
+                    minutes, seconds = divmod(int(duration), 60)
+                    embed.add_field(name="Duration", value=f"{minutes}:{seconds:02d}")
+                embed.add_field(name="Volume", value=f"{st.volume:.0%}")
+
                 await self._start_playback(
                     guild,
                     info,
                     audio_path=audio_path,
                     announce_channel=text_channel,
                     announce_text=status_message,
+                    progress=progress,
                     announce_embed=embed,
                     my_gen=my_gen,
                 )
@@ -1107,6 +1160,7 @@ class Music(commands.Cog):
             st.is_loading = True
             voice_start = time.perf_counter()
             voice_task = asyncio.create_task(self._ensure_voice(ctx))
+            progress = PlayProgress(ctx.channel, query)
             try:
                 s_start = time.perf_counter()
 
@@ -1120,7 +1174,7 @@ class Music(commands.Cog):
                 s_dl = time.perf_counter()
                 try:
                     info, audio_path = await asyncio.wait_for(
-                        search_and_download(lookup_query, download=not _FAST_START_STREAMING),
+                        search_and_download(lookup_query, download=not _FAST_START_STREAMING, on_candidate=progress.candidate),
                         timeout=_MUSIC_SEARCH_TIMEOUT,
                     )
                 except asyncio.TimeoutError:
@@ -1199,7 +1253,9 @@ class Music(commands.Cog):
                     else:
                         self._schedule_prefetch(ctx)
                 else:
-                    await self._play_track(ctx, info, ensure_voice=False)
+                    await self._play_track_for_guild(
+                        ctx.guild, info, text_channel=ctx.channel, ensure_voice=False, progress=progress,
+                    )
                     if added_msg:
                         await ctx.send(added_msg)
 
@@ -1212,9 +1268,10 @@ class Music(commands.Cog):
                 if not isinstance(e, TrackUnavailable):
                     logger.exception("Error loading track guild=%s query=%r: %s", ctx.guild.id, query, e)
                 message = f"❌ Could not load track: {e}"[:2000]
-                await ctx.send(message)
-            
-
+                await progress.finish(content=message, allowed_mentions=discord.AllowedMentions.none())
+            finally:
+                if not progress.finished.is_set():
+                    await progress.finish()
 
     @commands.command(aliases=['pn'])
     async def playnext(self, ctx, *, query: str):
