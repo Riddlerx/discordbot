@@ -13,6 +13,7 @@ from discord.ext import commands
 from music_backend import (
     TrackUnavailable,
     DEFAULT_USER_AGENT,
+    cache_stats,
     cleanup_all,
     cleanup_stale_audio_files,
     clone_info,
@@ -234,7 +235,9 @@ class Music(commands.Cog):
             while True:
                 await asyncio.sleep(60)
                 try:
-                    await asyncio.to_thread(cleanup_stale_audio_files)
+                    protected = {st.current_file for st in self._states.values()}
+                    protected.update(st.queue[0].get("_audio_path") for st in self._states.values() if st.queue)
+                    await asyncio.to_thread(cleanup_stale_audio_files, protected=protected)
                 except OSError:
                     logger.warning("Could not prune the audio cache", exc_info=True)
         except asyncio.CancelledError:
@@ -711,7 +714,7 @@ class Music(commands.Cog):
         if not isinstance(ctx.channel, discord.TextChannel) or ctx.channel.name != music_channel_name:
             raise commands.CheckFailure(f"❌ Music commands can only be used in the #{music_channel_name} channel.")
 
-        if ctx.command.name not in {"queue", "nowplaying"} and not in_playback_channel(ctx.author, ctx.voice_client):
+        if ctx.command.name not in {"queue", "nowplaying", "cache"} and not in_playback_channel(ctx.author, ctx.voice_client):
             raise commands.CheckFailure("❌ Join my voice channel to control playback." if ctx.voice_client else "❌ Join a voice channel first.")
         return True
 
@@ -1497,6 +1500,31 @@ class Music(commands.Cog):
              await ctx.send(f"\u2705 Volume set to **{level}%** (will apply to the next song).")
         else:
              await ctx.send(f"\u2705 Volume set to **{level}%**")
+
+    @commands.command()
+    @commands.cooldown(1, 5, commands.BucketType.guild)
+    async def cache(self, ctx):
+        """Show shared music storage and cache lookup statistics."""
+        try:
+            stats = await asyncio.to_thread(cache_stats)
+        except Exception:
+            logger.exception("Could not read music cache statistics")
+            await ctx.send("⚠️ Cache statistics are unavailable. Please try again later.")
+            return
+
+        hits, misses = stats["hits"], stats["misses"]
+        total = hits + misses
+        rate = f"{hits / total:.1%}" if total else "No lookups yet"
+        used, limit = stats["bytes"], stats["limit"]
+        embed = discord.Embed(title="💾 Music cache", color=discord.Color.blue())
+        embed.add_field(name="Cached tracks", value=f"{stats['songs']:,}")
+        embed.add_field(name="Audio storage", value=f"{used / 1024**2:,.1f} / {limit / 1024**2:,.0f} MiB ({used / limit:.1%})")
+        embed.add_field(name="Idle expiry", value=f"{stats['days']} days")
+        embed.add_field(name="Hit rate", value=rate)
+        embed.add_field(name="Lookups", value=f"{hits:,} hits · {misses:,} misses")
+        embed.add_field(name="Files evicted", value=f"{stats['evictions']:,}")
+        embed.set_footer(text="Bot-wide totals since tracking began • Includes prefetch lookups")
+        await ctx.send(embed=embed)
 
     @commands.command(aliases=['np'])
     async def nowplaying(self, ctx):

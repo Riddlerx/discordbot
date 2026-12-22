@@ -12,7 +12,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from contextlib import closing, nullcontext
+from contextlib import closing, contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 
@@ -103,6 +103,7 @@ _inflight_queries: dict[str, asyncio.Future] = {}
 _inflight_queries_lock = asyncio.Lock()
 _INFO_CACHE_TTL = max(1, int(os.getenv("MUSIC_CACHE_MAX_DAYS", "7"))) * 86400
 _INFO_CACHE_MAX_KEYS = 512
+_DISK_MAX_KEYS = max(4096, _AUDIO_CACHE_BYTES // (256 * 1024))
 _CACHE_INFO_FIELDS = ("id", "title", "duration", "thumbnail", "uploader", "webpage_url", "extractor_key", "ie_key", "ext")
 
 
@@ -261,14 +262,36 @@ def build_ydl_options(base_options: dict) -> dict:
     return options
 
 
+@contextmanager
+def _cache_db():
+    with closing(sqlite3.connect(_CACHE_DB, timeout=1)) as db, db:
+        db.execute("CREATE TABLE IF NOT EXISTS tracks (key BLOB PRIMARY KEY, video TEXT, metadata TEXT, used REAL)")
+        db.execute("CREATE INDEX IF NOT EXISTS tracks_video ON tracks(video)")
+        db.execute("CREATE TABLE IF NOT EXISTS reuse (video TEXT PRIMARY KEY, hits INTEGER NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS totals (event TEXT PRIMARY KEY, count INTEGER NOT NULL)")
+        yield db
+
+
+def _record_lookup(video=None):
+    """Count once per cache hit or fresh extraction, not per alias or retry."""
+    try:
+        with _cache_db() as db:
+            db.execute("INSERT INTO totals VALUES (?, 1) ON CONFLICT(event) DO UPDATE SET count=count+1",
+                       ("hits" if video else "misses",))
+            if video:
+                db.execute("INSERT INTO reuse VALUES (?, 1) ON CONFLICT(video) DO UPDATE SET hits=hits+1", (video,))
+                db.execute("UPDATE tracks SET used = ? WHERE video = ?", (time.time(), video))
+    except sqlite3.Error as exc:
+        logger.warning("Could not record cache lookup: %s", exc)
+
+
 def _disk_cache(keys, info=None):
     """Index local YouTube audio, never session data or expiring stream URLs."""
     hashes = [hashlib.sha256(key.encode()).digest() for key in keys if key]
     if not hashes:
         return None
     try:
-        with closing(sqlite3.connect(_CACHE_DB, timeout=1)) as db, db:
-            db.execute("CREATE TABLE IF NOT EXISTS tracks (key BLOB PRIMARY KEY, video TEXT, metadata TEXT, used REAL)")
+        with _cache_db() as db:
             now = time.time()
             if info is not None:
                 video = info.get("id", "")
@@ -281,7 +304,7 @@ def _disk_cache(keys, info=None):
                                [(key, video, payload, now) for key in hashes])
                 db.execute("DELETE FROM tracks WHERE used < ?", (now - _INFO_CACHE_TTL,))
                 db.execute("DELETE FROM tracks WHERE rowid IN (SELECT rowid FROM tracks ORDER BY used DESC LIMIT -1 OFFSET ?)",
-                           (_INFO_CACHE_MAX_KEYS,))
+                           (_DISK_MAX_KEYS,))
                 return None
             for key in hashes:
                 row = db.execute("SELECT video, metadata FROM tracks WHERE key = ? AND used >= ?",
@@ -292,7 +315,6 @@ def _disk_cache(keys, info=None):
                     if not get_audio_path(video, cached.get("ext")):
                         db.execute("DELETE FROM tracks WHERE video = ?", (video,))
                         continue
-                    db.execute("UPDATE tracks SET used = ? WHERE video = ?", (now, video))
                     return cached
     except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
         logger.warning("Skipping persistent music cache: %s", exc)
@@ -359,31 +381,88 @@ def cleanup_all():
             pass
 
 
-def cleanup_stale_audio_files(max_age_seconds: int = _INFO_CACHE_TTL):
-    """Keep recently used files and evict oldest completed downloads first."""
-    now = time.time()
-    with _AUDIO_CACHE_LOCK, os.scandir(TEMP_DIR) as entries:
-        files = []
+def _audio_files():
+    with os.scandir(TEMP_DIR) as entries:
         for entry in entries:
+            video, ext = os.path.splitext(entry.name)
+            if ext[1:].lower() not in _AUDIO_EXTENSIONS:
+                continue
             try:
                 if entry.is_file(follow_symlinks=False):
                     stat = entry.stat(follow_symlinks=False)
-                    files.append((stat.st_mtime, stat.st_size, entry.path))
-                elif entry.name.startswith("download-") and entry.is_dir(follow_symlinks=False):
-                    if now - entry.stat(follow_symlinks=False).st_mtime > 86400:
-                        shutil.rmtree(entry.path, ignore_errors=True)
+                    yield video, stat.st_mtime, stat.st_size, entry.path
             except FileNotFoundError:
                 continue
-        total = sum(size for _, size, _ in files)
-        for modified, size, path in sorted(files):
+
+
+def cache_stats():
+    """Bot-wide aggregates only: never expose other servers' titles or queries."""
+    with _AUDIO_CACHE_LOCK:
+        files = list(_audio_files())
+    with _cache_db() as db:
+        totals = dict(db.execute("SELECT event, count FROM totals"))
+    return {
+        "songs": len({item[0] for item in files}),
+        "bytes": sum(item[2] for item in files),
+        "limit": _AUDIO_CACHE_BYTES,
+        "days": _INFO_CACHE_TTL // 86400,
+        "hits": totals.get("hits", 0),
+        "misses": totals.get("misses", 0),
+        "evictions": totals.get("evictions", 0),
+    }
+
+
+def cleanup_stale_audio_files(max_age_seconds: int = _INFO_CACHE_TTL, *, protected=()):
+    """Enforce idle expiry first, then prefer recent, frequently reused tracks."""
+    now = time.time()
+    with os.scandir(TEMP_DIR) as entries:
+        for entry in entries:
+            if entry.name.startswith("download-") and entry.is_dir(follow_symlinks=False):
+                try:
+                    if now - entry.stat(follow_symlinks=False).st_mtime > 86400:
+                        shutil.rmtree(entry.path, ignore_errors=True)
+                except FileNotFoundError:
+                    continue
+    try:
+        with _cache_db() as db:
+            hits = dict(db.execute("SELECT video, hits FROM reuse"))
+    except sqlite3.Error as exc:
+        logger.warning("Cache popularity unavailable; using file ages: %s", exc)
+        hits = {}
+
+    def priority(item):
+        video, modified, _, _ = item
+        # A bounded bonus keeps old favorites from crowding out new songs forever.
+        bonus = min(hits.get(video, 0), 8) * max_age_seconds / 16
+        return (now - modified <= max_age_seconds, modified + bonus)
+
+    removed = []
+    with _AUDIO_CACHE_LOCK:
+        files = list(_audio_files())
+        total = sum(item[2] for item in files)
+        for video, modified, size, path in sorted(files, key=priority):
             age = now - modified
-            if age < 30 or (age <= max_age_seconds and total <= _AUDIO_CACHE_BYTES):
+            if age <= max_age_seconds and total <= _AUDIO_CACHE_BYTES:
                 break
+            if age < 30 or path in protected:
+                continue
             try:
                 os.unlink(path)
+                removed.append(video)
                 total -= size
             except OSError as exc:
                 logger.debug("Could not evict cached audio %s: %s", path, exc)
+        remaining = {video for video, *_ in _audio_files()} if removed or hits else set()
+    obsolete = (set(removed) | hits.keys()) - remaining
+    if removed or obsolete:
+        try:
+            with _cache_db() as db:
+                db.executemany("DELETE FROM tracks WHERE video = ?", [(v,) for v in obsolete])
+                db.executemany("DELETE FROM reuse WHERE video = ?", [(v,) for v in obsolete])
+                db.execute("INSERT INTO totals VALUES ('evictions', ?) ON CONFLICT(event) DO UPDATE SET count=count+excluded.count",
+                           (len(removed),))
+        except sqlite3.Error as exc:
+            logger.warning("Could not prune music index: %s", exc)
 
 
 def is_url_query(query: str) -> bool:
@@ -437,6 +516,7 @@ async def search_and_download(
         if cached and cached.get("id"):
             existing_path = get_audio_path(cached["id"], cached.get("ext"))
             if existing_path:
+                await asyncio.to_thread(_record_lookup, cached["id"])
                 logger.info("yt-dlp timing cache=hit video_id=%s", cached["id"])
                 return cached, existing_path
 
@@ -458,6 +538,7 @@ async def search_and_download(
             existing_path = get_audio_path(cached["id"], cached.get("ext"))
             if existing_path:
                 await store_cached_info(cached, original_query)
+                await asyncio.to_thread(_record_lookup, cached["id"])
                 logger.info("yt-dlp timing cache=hit video_id=%s", cached["id"])
                 return cached, existing_path
 
@@ -478,7 +559,16 @@ async def search_and_download(
     try:
         loop = asyncio.get_running_loop()
 
+        reused = None
+
         def do_extract():
+            try:
+                return resolve()
+            finally:
+                if not refresh:
+                    _record_lookup(reused)
+
+        def resolve():
             selected: dict | None = None
 
             def track_found(info: dict):
@@ -531,7 +621,6 @@ async def search_and_download(
                     path = get_audio_path(info["id"], info.get("ext"))
                     if not path:
                         raise FileNotFoundError(f"Download finished but file not found for {info.get('id')}")
-                    cleanup_stale_audio_files()
                     return info, path
                 return info, info["url"]
 
@@ -555,7 +644,29 @@ async def search_and_download(
                         logger.info("YouTube client %s failed; retrying same URL with defaults", client)
                 return extract_track_once(url)
 
+            def local_video(video, title=None):
+                nonlocal reused
+                if refresh or not download or not re.fullmatch(r"[a-zA-Z0-9_-]{11}", video or ""):
+                    return None
+                path = get_audio_path(video)
+                if not path:
+                    return None
+                canonical = f"https://www.youtube.com/watch?v={video}"
+                cached = _disk_cache([canonical])
+                if not cached or cached.get("id") != video:
+                    if not title:
+                        return None
+                    cached = {"id": video, "title": title, "webpage_url": canonical,
+                              "extractor_key": "Youtube", "ext": os.path.splitext(path)[1][1:]}
+                reused = video
+                logger.info("yt-dlp timing cache=hit match=video_id video_id=%s", video)
+                return cached, path
+
             if is_url_query(query):
+                if YoutubeIE.suitable(query):
+                    local = local_video(YoutubeIE.get_temp_id(query))
+                    if local:
+                        return local
                 return extract_track(query)
 
             # Resolve one candidate at a time, in YouTube's original ranking.
@@ -568,6 +679,9 @@ async def search_and_download(
                 url = resolved_track_url(entry) or entry.get("url")
                 if not url or not is_url_query(url):
                     continue
+                local = local_video(entry["id"], entry.get("title"))
+                if local:
+                    return local
                 if on_candidate:
                     loop.call_soon_threadsafe(on_candidate, entry.get("title") or query)
                 try:
