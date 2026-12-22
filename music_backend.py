@@ -223,17 +223,9 @@ def get_yt_dlp_auth_config() -> dict:
     return auth_options
 
 
-YDL_CLIENT_FALLBACKS = [
-    # NOTE: an empty player_client list (yt-dlp's default client selection) was
-    # tried first and reliably failed on this datacenter IP with "The page needs
-    # to be reloaded", costing ~3.5s on every single search before falling back.
-    # mweb is the client that reliably works here, so try it first.
-    ["mweb"],
-    ["android"],
-    ["ios"],
-    ["tv"],
-    ["web", "web_creator"],
-]
+class TrackUnavailable(Exception):
+    """An expected failure to find playable audio."""
+
 
 def build_ydl_options(base_options: dict) -> dict:
     auth_cfg = get_yt_dlp_auth_config()
@@ -362,24 +354,6 @@ def resolved_track_url(info: dict) -> str | None:
     return None
 
 
-def _playable_reject_reason(info: dict | None) -> str:
-    """Why is_playable_video_info() rejected this entry? For logging only."""
-    if not info:
-        return "entry is None"
-    if not info.get("id"):
-        return "missing id"
-    if info.get("_type") in {"channel", "playlist", "multi_video"}:
-        return f"type={info.get('_type')!r}"
-    video_id = str(info.get("id", ""))
-    if info.get("channel_id") == info.get("id") and video_id.startswith("UC"):
-        return "id == channel_id (channel, not video)"
-    if video_id.startswith("UC") and not info.get("duration"):
-        return "UC-prefixed id with no duration"
-    if not (info.get("url") or info.get("webpage_url") or info.get("original_url")):
-        return "no url/webpage_url/original_url"
-    return "unknown"
-
-
 def is_playable_video_info(info: dict | None) -> bool:
     if not info or not info.get("id"):
         return False
@@ -429,9 +403,6 @@ async def search_and_download(
         else:
             raise Exception("Could not extract song info from this Spotify link. Please try searching for the song name instead.")
 
-        if not query.lower().endswith("audio") and not query.lower().endswith("lyrics"):
-            query = f"{query} audio"
-
     normalized = normalize_query(query)
 
     if not refresh and is_spotify:
@@ -462,11 +433,6 @@ async def search_and_download(
 
         def do_extract():
             selected: dict | None = None
-            search_query = query
-            # Skip auto-appending "audio" if the user is already being specific about the version
-            # or if they are already looking for a cover/piano version.
-            if not is_url_query(query) and not re.search(r"\b(audio|lyrics|song|official|music|mv|video|original|origin|cover|piano|remix)\b", query, re.I):
-                search_query = f"{query} audio"
 
             def track_found(info: dict):
                 nonlocal selected
@@ -477,14 +443,13 @@ async def search_and_download(
                     if on_track_found is not None:
                         loop.call_soon_threadsafe(on_track_found, clone_info(selected))
 
-            def extract_with_options(extract_query: str, *, should_download: bool, playlist_items: str = "1", player_clients: list[str] | None = None):
+            def extract_with_options(extract_query: str, *, flat_search: bool = False):
                 opts = build_ydl_options(YDL_OPTIONS_FAST)
+                should_download = download and not flat_search
                 opts["skip_download"] = not should_download
-                opts["playlist_items"] = playlist_items
-                if player_clients:
-                    opts.setdefault("extractor_args", {}).setdefault("youtube", {})["player_client"] = player_clients
-                direct_url = is_url_query(extract_query)
-                if direct_url:
+                if flat_search:
+                    opts.update(extract_flat=True, lazy_playlist=False, playlist_items="1:5")
+                else:
                     opts["default_search"] = "auto"
 
                 started_at = time.perf_counter()
@@ -508,18 +473,9 @@ async def search_and_download(
                             extraction_elapsed = (download_started if download_started is not None else finished_at) - started_at
                             download_phase = f"{finished_at - download_started:.2f}s" if download_started is not None else "none"
                             logger.info(
-                                "yt-dlp timing input=%s client=%s outcome=%s extraction=%.2fs download_phase=%s",
-                                "url" if direct_url else "search", player_clients, outcome, extraction_elapsed, download_phase,
+                                "yt-dlp timing input=%s outcome=%s extraction=%.2fs download_phase=%s",
+                                "search" if flat_search else "url", outcome, extraction_elapsed, download_phase,
                             )
-
-            def normalize_extracted_info(info: dict | None) -> dict:
-                if info and "entries" in info:
-                    info = first_playable_video(info["entries"])
-                    if not info:
-                        raise Exception("No playable video results found.")
-                if not is_playable_video_info(info):
-                    raise Exception("Could not extract playable video info.")
-                return info
 
             def result_from_info(info: dict) -> tuple[dict, str]:
                 if download:
@@ -530,78 +486,35 @@ async def search_and_download(
                     return info, path
                 return info, info["url"]
 
-            def try_extract(client_idx: int = 0):
-                clients = YDL_CLIENT_FALLBACKS[client_idx]
-                target = (resolved_track_url(selected) if selected else None) or (query if is_url_query(query) else search_query)
-                logger.info("Trying yt-dlp with player_client=%s query=%r", clients, target)
-                try:
-                    info = normalize_extracted_info(
-                        extract_with_options(target, should_download=download, player_clients=clients)
-                    )
-                    return result_from_info(info)
-                except FileNotFoundError as exc:
-                    logger.warning("yt-dlp no audio file query=%r: %s", query, exc)
-                    if selected or is_url_query(query):
-                        raise
-                    return try_fallback_search(clients=clients, client_idx=client_idx)
-                except Exception as exc:
-                    err_msg = str(exc)
-                    if "403" in err_msg or "Forbidden" in err_msg or "page needs to be reloaded" in err_msg or "not a bot" in err_msg or "format is not available" in err_msg:
-                        if client_idx < len(YDL_CLIENT_FALLBACKS) - 1 and (not selected or is_url_query(target) or resolved_track_url(selected)):
-                            logger.warning("yt-dlp %s with client=%s query=%r, trying next client", exc, clients, query)
-                            return try_extract(client_idx + 1)
-                        raise
-                    if selected or is_url_query(query):
-                        raise
-                    if "Sign in to confirm your age" in err_msg or "confirm your age" in err_msg:
-                        retry_query = f"{query} lyrics" if "lyrics" not in query.lower() else f"{query} audio"
-                        logger.info("Age restriction detected for %r. Retrying with: %r", query, retry_query)
-                        return try_fallback_search(custom_query=retry_query, clients=clients, client_idx=client_idx)
-                    logger.warning("yt-dlp result not playable query=%r: %s", query, exc)
-                    return try_fallback_search(clients=clients, client_idx=client_idx)
-
-            def try_fallback_search(custom_query: str = None, clients: list[str] | None = None, client_idx: int = 0):
-                target_query = custom_query or search_query
-                # Must pass the same player client: omitting it falls back to
-                # yt-dlp's default client, which is blocked on this datacenter IP
-                # ("The page needs to be reloaded") and returns nothing playable.
-                search_info = extract_with_options(
-                    f"ytsearch5:{target_query}",
-                    should_download=False,
-                    playlist_items="1:5",
-                    player_clients=clients,
-                )
-                entries = search_info.get("entries") if search_info else None
-                info = first_playable_video(entries)
-                if not info:
-                    # Log why each candidate was rejected; this is opaque otherwise.
-                    sample = [e for e in (entries or []) if e][:5]
-                    if not sample:
-                        logger.warning("yt-dlp search returned no entries query=%r client=%s", target_query, clients)
-                    else:
-                        reasons = [f"{e.get('id') or e.get('title')!r}: {_playable_reject_reason(e)}" for e in sample]
-                        logger.warning(
-                            "yt-dlp search returned %d entries, none playable query=%r client=%s | %s",
-                            len(entries or []), target_query, clients, "; ".join(reasons),
-                        )
-                    # This client produced nothing usable; try the next one before
-                    # giving up, since some clients return unusable entries for a query.
-                    if client_idx < len(YDL_CLIENT_FALLBACKS) - 1:
-                        nxt = YDL_CLIENT_FALLBACKS[client_idx + 1]
-                        logger.warning("No playable results with client=%s query=%r, trying next client %s", clients, target_query, nxt)
-                        return try_fallback_search(custom_query=custom_query, clients=nxt, client_idx=client_idx + 1)
-                    raise Exception("No playable video results found.")
-                video_query = resolved_track_url(info) or info.get("original_url")
-                if not video_query:
-                    video_query = info.get("url")
-                if not video_query:
-                    raise Exception("Search result is missing a playable URL.")
-                info = normalize_extracted_info(
-                    extract_with_options(video_query, should_download=download, player_clients=clients)
-                )
+            def extract_track(url: str):
+                info = extract_with_options(url)
+                if info and "entries" in info:
+                    info = first_playable_video(info["entries"])
+                if not is_playable_video_info(info):
+                    raise TrackUnavailable("No playable audio found.")
                 return result_from_info(info)
 
-            return try_extract()
+            if is_url_query(query):
+                return extract_track(query)
+
+            # Resolve one candidate at a time, in YouTube's original ranking.
+            results = extract_with_options(f"ytsearch5:{query}", flat_search=True)
+            seen = set()
+            for entry in (results or {}).get("entries") or []:
+                if not is_playable_video_info(entry) or entry["id"] in seen:
+                    continue
+                seen.add(entry["id"])
+                url = resolved_track_url(entry) or entry.get("url")
+                if not url or not is_url_query(url):
+                    continue
+                try:
+                    return extract_track(url)
+                except (yt_dlp.utils.DownloadError, TrackUnavailable) as exc:
+                    # Never change songs after the queue has announced a selection.
+                    if selected is not None:
+                        raise
+                    logger.info("Skipping unavailable result %s: %s", entry["id"], exc)
+            raise TrackUnavailable("No playable results found. Try a more specific title or a direct link.")
 
         async with _extract_semaphore:
             info, result_path = await loop.run_in_executor(_ydl_executor, do_extract)
@@ -614,6 +527,12 @@ async def search_and_download(
     except asyncio.CancelledError:
         future.cancel()
         raise
+    except yt_dlp.utils.DownloadError as exc:
+        logger.warning("yt-dlp could not load track: %s", exc)
+        error = TrackUnavailable("This track is unavailable. Try another link or search by title.")
+        future.set_exception(error)
+        future.exception()
+        raise error from exc
     except Exception as exc:
         logger.warning("yt-dlp extraction failed query=%r refresh=%s download=%s: %s", query, refresh, download, exc)
         future.set_exception(exc)
@@ -658,17 +577,10 @@ async def warmup_extractors(*, warmup_youtube: bool, delay_seconds: int = 5):
     def do_warmup():
         opts = build_ydl_options(YDL_OPTIONS_FAST)
         opts['quiet'] = True
-        # Use the same client as real searches; the default one is blocked from
-        # this IP and just logs a bogus "page needs to be reloaded" at startup.
-        opts.setdefault("extractor_args", {}).setdefault("youtube", {})["player_client"] = YDL_CLIENT_FALLBACKS[0]
         with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl._ies = ydl._ies 
             if warmup_youtube:
-                try:
-                    ydl.extract_info("ytsearch1:test", download=False)
-                except Exception:
-                    pass
+                ydl.extract_info("ytsearch1:test", download=False)
 
     await loop.run_in_executor(_ydl_executor, do_warmup)
     elapsed_ms = (time.perf_counter() - start) * 1000
-    logger.info("Music extractors warmed and challenge solvers ready in %.0fms", elapsed_ms)
+    logger.info("Music extractor startup completed in %.0fms", elapsed_ms)

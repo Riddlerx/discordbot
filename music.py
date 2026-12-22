@@ -11,6 +11,7 @@ import discord
 from discord.ext import commands
 
 from music_backend import (
+    TrackUnavailable,
     DEFAULT_USER_AGENT,
     cleanup_all,
     cleanup_stale_audio_files,
@@ -1194,7 +1195,8 @@ class Music(commands.Cog):
                 if st.load_generation != my_gen:
                     return
                 st.is_loading = False
-                logger.exception("Error loading track guild=%s query=%r: %s", ctx.guild.id, query, e)
+                if not isinstance(e, TrackUnavailable):
+                    logger.exception("Error loading track guild=%s query=%r: %s", ctx.guild.id, query, e)
                 message = f"❌ Could not load track: {e}"[:2000]
                 await ctx.send(message)
             
